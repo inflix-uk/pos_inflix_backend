@@ -101,7 +101,17 @@ async function validateUniqueBarcodeAndImei(items, excludePurchaseId, tenantId) 
     const tid = tenantId || 'default';
     if (barcodes.length > 0) {
         const uniqueBarcodes = [...new Set(barcodes)];
-        const inProduct = await Product.findOne({ tenantId: tid, barcode: { $in: uniqueBarcodes } }).select('barcode').lean();
+        // A stock transfer creates a Product with the line's own barcode. A barcode this purchase already
+        // has is not a duplicate, or the purchase could never be edited again after a transfer.
+        let barcodesToCheck = uniqueBarcodes;
+        if (excludePurchaseId) {
+            const current = await Purchase.findOne({ _id: excludePurchaseId, tenantId: tid }).select('items.barcode').lean();
+            const own = new Set(((current && current.items) || []).map((it) => String(it.barcode || '').trim()));
+            barcodesToCheck = uniqueBarcodes.filter((b) => !own.has(b));
+        }
+        const inProduct = barcodesToCheck.length > 0
+            ? await Product.findOne({ tenantId: tid, barcode: { $in: barcodesToCheck } }).select('barcode').lean()
+            : null;
         if (inProduct) {
             return { valid: false, message: `Barcode "${inProduct.barcode}" already exists in products. Each barcode must be unique.` };
         }

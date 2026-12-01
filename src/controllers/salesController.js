@@ -1277,7 +1277,10 @@ exports.hardDeleteSale = asyncHandler(async (req, res) => {
         });
     }
 
-    await reverseSaleInventoryAndLedger(sale);
+    // Voiding already gave back the stock, serials and balance; doing it again would add them twice.
+    if (sale.status !== 'voided') {
+        await reverseSaleInventoryAndLedger(sale);
+    }
 
     if (sale.status === 'active') {
         metricsService.decrementSaleVoided(
