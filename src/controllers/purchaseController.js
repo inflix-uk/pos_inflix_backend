@@ -18,6 +18,7 @@ const activityLogService = require('../services/activityLogService');
 const serialIndexService = require('../services/serialIndexService');
 const { serialLookupCandidates } = require('../utils/serialUtil');
 const stockItemService = require('../services/stockItemService');
+const { QUANTITY_EDIT_KIND } = require('../services/stockMovementService');
 const { getTenantIdFromReq } = require('../middleware/auth');
 const {
     distinctSerialNumbersSoldOnActiveSales,
@@ -2385,6 +2386,7 @@ exports.updatePurchaseItemQuantity = asyncHandler(async (req, res) => {
 
     const tenantId = getTenantIdFromReq(req);
     let lastError;
+    let quantityBefore = null;
     for (let attempt = 0; attempt < MAX_PURCHASE_UPDATE_RETRIES; attempt++) {
         const purchase = await Purchase.findOne({ _id: purchaseId, tenantId });
         if (!purchase) {
@@ -2411,6 +2413,7 @@ exports.updatePurchaseItemQuantity = asyncHandler(async (req, res) => {
                     message: 'Only non-serial (other) items can have their quantity updated'
                 });
             }
+            quantityBefore = Number(item.quantity) || 0;
             item.quantity = quantity;
         }
         if (name !== null) {
@@ -2446,6 +2449,21 @@ exports.updatePurchaseItemQuantity = asyncHandler(async (req, res) => {
 
     const purchase = await Purchase.findOne({ _id: purchaseId, tenantId });
     const item = (purchase?.items || []).find((i) => String(i._id) === String(itemId));
+
+    // The edit overwrites the line, so this log is the only record of when stock was added or removed
+    // by hand. The stock in / out report reads it.
+    if (quantity !== null && quantity !== quantityBefore) {
+        await auditService.logFromReq(req, 'Purchase', String(purchaseId), 'ADJUSTMENT', {
+            kind: QUANTITY_EDIT_KIND,
+            tenantId,
+            itemId: String(itemId),
+            itemName: item?.name || '',
+            before: quantityBefore,
+            after: quantity,
+            unitCost: Number(item?.purchasePrice) || 0,
+            locationId: item?.sendTo ? String(item.sendTo) : null
+        });
+    }
 
     // When salePrice or purchasePrice was updated on a serial item, refresh SerialIndex (and Redis) in the
     // background so the response returns fast. Sold / returned / moved IMEIs on the same line keep their status.

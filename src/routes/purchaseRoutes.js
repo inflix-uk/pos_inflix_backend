@@ -20,6 +20,7 @@ const {
     searchSerialProducts,
     salesTypeahead
 } = require('../controllers/purchaseController');
+const { getStockMovement } = require('../controllers/stockMovementController');
 
 // All routes require authentication
 router.use(protect);
@@ -30,6 +31,8 @@ router.get('/serial/search', requirePermission('purchase.view', 'parcel.create',
 router.get('/sales-typeahead', requirePermission('purchase.view', 'sale.create'), salesTypeahead);
 router.get('/stock-list', requirePermission('stock.view', 'purchase.view'), getStockList);
 router.get('/stock-view-rows', requirePermission('stock.view', 'purchase.view'), getStockViewRows);
+// Covers past sales, so it needs report.view as well (requirePermission is any-of, hence two checks).
+router.get('/stock-movement', requirePermission('stock.view', 'purchase.view'), requirePermission('report.view'), getStockMovement);
 router.get('/find-in-stock-serial/:serial', requirePermission('stock.view', 'purchase.view', 'purchase.return'), getFindInStockSerial);
 router.post('/find-in-stock-serials', requirePermission('stock.view', 'purchase.view', 'purchase.return'), getFindInStockSerialsBatch);
 // Read-only tax label (Marginal VAT / Normal VAT) for sale/invoice cart lines.
