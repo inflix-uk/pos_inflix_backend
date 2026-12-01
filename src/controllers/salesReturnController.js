@@ -12,6 +12,7 @@ const activityLogService = require('../services/activityLogService');
 const purchaseReturnService = require('../services/purchaseReturnService');
 const serialIndexService = require('../services/serialIndexService');
 const stockItemService = require('../services/stockItemService');
+const returnRestockService = require('../services/returnRestockService');
 const metricsService = require('../services/metricsService');
 const { getTenantIdFromReq } = require('../middleware/auth');
 const { getUserLocationScope } = require('../utils/dashboardHelpers');
@@ -28,6 +29,9 @@ async function invalidateSalesReturnCaches(tenantId) {
     const purchaseCtrl = require('./purchaseController');
     purchaseCtrl.invalidateStockPurchasesCache?.(tenantId);
     purchaseCtrl.invalidateStockSerialSetCache?.(tenantId);
+    purchaseCtrl.invalidateForSalesCache?.(tenantId);
+    purchaseCtrl.invalidateTypeaheadCache?.(tenantId);
+    await cache.bumpNs('purchases:list', tenantId);
 }
 
 const DEST_TO_SERIAL = { restock: 'in_stock', damaged: 'damaged', refurb: 'refurb', return_to_supplier: 'return_to_supplier' };
@@ -299,6 +303,8 @@ exports.createSalesReturn = asyncHandler(async (req, res) => {
       doc.occurredAt || doc.createdAt
     ).catch(() => {});
 
+    returnRestockService.refreshStockItems(doc.items, tenantId).catch(() => {});
+
     const restockSerials = [];
     for (const it of doc.items || []) {
         const serials = Array.isArray(it.serialNumbers) ? it.serialNumbers.filter(Boolean) : [];
@@ -453,8 +459,9 @@ exports.updateSalesReturn = asyncHandler(async (req, res) => {
     if (body.status) salesReturn.status = body.status;
     if (body.paymentStatus) salesReturn.paymentStatus = body.paymentStatus;
 
+    let newItems = null;
     if (body.items && Array.isArray(body.items) && body.items.length > 0) {
-        salesReturn.items = body.items.map((it) => {
+        newItems = body.items.map((it) => {
             const dest = ['restock', 'damaged', 'refurb', 'return_to_supplier'].includes(it.returnDestination) ? it.returnDestination : 'restock';
             return {
                 product: it.product || '',
@@ -471,7 +478,7 @@ exports.updateSalesReturn = asyncHandler(async (req, res) => {
         });
     }
 
-    const total = round2(salesReturn.items.reduce((s, i) => s + i.subtotal, 0));
+    const total = round2((newItems || salesReturn.items).reduce((s, i) => s + i.subtotal, 0));
     salesReturn.orderTax = round2(Number(body.orderTax) ?? salesReturn.orderTax);
     salesReturn.discount = round2(Number(body.discount) ?? salesReturn.discount);
     salesReturn.shipping = round2(Number(body.shipping) ?? salesReturn.shipping);
@@ -480,8 +487,24 @@ exports.updateSalesReturn = asyncHandler(async (req, res) => {
     salesReturn.paid = round2(Number(body.paid) ?? salesReturn.paid);
     salesReturn.due = round2(salesReturn.grandTotal - salesReturn.paid);
 
-    await salesReturn.save();
+    await transactionService.runWithTransaction(async (session) => {
+        if (newItems) {
+            // Older returns never restocked; editing one must not start to, as staff may have corrected the quantity by hand.
+            if (salesReturn.restocksPurchases) {
+                await returnRestockService.undoRestock(beforeSnapshot, { tenantId, session });
+                await returnRestockService.applyRestock(newItems, {
+                    tenantId,
+                    reference: String(salesReturn.linkedInvoiceRef || '').trim(),
+                    session,
+                    excludeReturnId: salesReturn._id
+                });
+            }
+            salesReturn.items = newItems;
+        }
+        await salesReturn.save({ session });
+    });
     const doc = salesReturn.toObject();
+    returnRestockService.refreshStockItems([...beforeSnapshot.items, ...doc.items], tenantId).catch(() => {});
     await auditService.logFromReq(req, 'SalesReturn', salesReturn._id, 'UPDATE', {
         before: beforeSnapshot,
         after: doc
@@ -541,7 +564,11 @@ exports.deleteSalesReturn = asyncHandler(async (req, res) => {
         }
     }
     const beforeSnapshot = salesReturn.toObject();
-    await salesReturn.deleteOne();
+    await transactionService.runWithTransaction(async (session) => {
+        await returnRestockService.undoRestock(beforeSnapshot, { tenantId, session });
+        await salesReturn.deleteOne({ session });
+    });
+    returnRestockService.refreshStockItems(beforeSnapshot.items, tenantId).catch(() => {});
     await auditService.logFromReq(req, 'SalesReturn', req.params.id, 'DELETE', { before: beforeSnapshot });
     await activityLogService.logFromReq(req, {
         action: 'DELETE_RETURN',

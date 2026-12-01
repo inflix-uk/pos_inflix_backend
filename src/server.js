@@ -97,32 +97,6 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Debug: show which tenant DB is resolved for this request
-app.get('/api/debug/tenant', async (req, res) => {
-    const mongoose = require('mongoose');
-    const tenantContext = require('./lib/tenantContext');
-    const store = tenantContext.getStore();
-    const tenantDb = (store && store.tenantDb) ? store.tenantDb : mongoose.connection;
-    const dbName = tenantDb.name || tenantDb.db?.databaseName || '-';
-
-    let userEmails = [];
-    try {
-        const users = await tenantDb.collection('users').find({}, { projection: { email: 1, role: 1, tenantId: 1 } }).limit(20).toArray();
-        userEmails = users.map(u => ({ email: u.email, role: u.role, tenantId: u.tenantId }));
-    } catch (e) {
-        userEmails = [{ error: e.message }];
-    }
-
-    res.json({
-        success: true,
-        hostname: req.hostname,
-        resolvedTenantId: req.tenantId || '-',
-        database: dbName,
-        defaultDb: mongoose.connection.name || mongoose.connection.db?.databaseName || '-',
-        users: userEmails,
-    });
-});
-
 // Diagnostic: confirm every model schema is registered in the per-tenant registry
 // AND on the resolved tenant DB. Use this when debugging populate-returns-raw-id
 // issues — it tells you instantly if the registry is missing a schema or if the

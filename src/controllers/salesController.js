@@ -15,6 +15,7 @@ const salesTransactionService = require('../services/salesTransactionService');
 const activityLogService = require('../services/activityLogService');
 const serialIndexService = require('../services/serialIndexService');
 const stockItemService = require('../services/stockItemService');
+const { restockedBySku, withoutRestocked } = require('../services/returnRestockService');
 const metricsService = require('../services/metricsService');
 const paymentAccountService = require('../services/paymentAccountService');
 const invoiceDelivery = require('../utils/invoiceDelivery');
@@ -305,7 +306,12 @@ async function reverseSaleInventoryAndLedger(sale, voidedByUserId = null) {
     const toReturn = items.map((i) => ({ sku: i.sku, quantity: Math.max(0, Number(i.quantity) || 0) }));
     if (toReturn.length > 0) {
         await incrementProductQuantities(toReturn);
-        await incrementPurchaseItemQuantities(toReturn.filter((i) => i.sku && String(i.sku).endsWith('-no-imei')));
+        // Units a return already put back must not be added a second time.
+        const nonSerial = toReturn.filter((i) => i.sku && String(i.sku).endsWith('-no-imei'));
+        if (nonSerial.length > 0) {
+            const restocked = await restockedBySku(sale.tenantId || 'default', (sale.reference || '').trim());
+            await incrementPurchaseItemQuantities(withoutRestocked(nonSerial, restocked));
+        }
     }
 
     if (sale.type === 'wholesale' && sale.customerId) {
@@ -1026,7 +1032,16 @@ exports.updateSale = asyncHandler(async (req, res) => {
         }
         if (toReturn.length > 0) {
             await incrementProductQuantities(toReturn);
-            await incrementPurchaseItemQuantities(toReturn.filter((i) => i.sku.endsWith('-no-imei')));
+            // A line can only give back what returns haven't already put back.
+            const nonSerial = toReturn.filter((i) => i.sku.endsWith('-no-imei'));
+            if (nonSerial.length > 0) {
+                const restocked = await restockedBySku(tenantId, (sale.reference || '').trim());
+                const capped = nonSerial.map((i) => ({
+                    ...i,
+                    quantity: Math.min(i.quantity, Math.max(0, (oldBySku[i.sku] || 0) - (restocked[i.sku] || 0))),
+                }));
+                await incrementPurchaseItemQuantities(capped.filter((i) => i.quantity > 0));
+            }
         }
         if (toSell.length > 0) {
             await decrementProductQuantities(toSell);
@@ -1206,7 +1221,8 @@ exports.deleteSale = asyncHandler(async (req, res) => {
     if (soldSerialsForRevert.length > 0) {
         stockItemService.markInStock(soldSerialsForRevert, tenantId).catch(() => {});
     }
-    for (const item of (sale.items || [])) {
+    const restockedByReturns = await restockedBySku(tenantId, (sale.reference || '').trim());
+    for (const item of withoutRestocked(sale.items || [], restockedByReturns)) {
         const serials = Array.isArray(item.serialNumbers) ? item.serialNumbers : [];
         if (serials.length > 0) continue;
         const qty = Number(item.quantity) || 0;

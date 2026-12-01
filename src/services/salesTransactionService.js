@@ -16,6 +16,7 @@ const paymentAccountService = require('./paymentAccountService');
 const PAYMENT_METHOD_TO_LEDGER = { cash: 'cash', card: 'card', bank: 'bank' };
 const Product = require('../models/Product');
 const Purchase = require('../models/Purchase');
+const { applyRestock } = require('./returnRestockService');
 const { findActiveSoldSerialsAmong } = require('../utils/activeSoldSerialQueries');
 const { findBlockingReturnedToSupplierAmong } = require('../utils/returnedToSupplierQueries');
 
@@ -693,6 +694,9 @@ async function createSalesReturnInTransaction(session, body, options = {}) {
         };
     });
 
+    // Non-serial units go back on their purchase line. Before the return is saved, so it doesn't count itself.
+    await applyRestock(items, { tenantId, reference: linkedRef, session });
+
     const total = round2(items.reduce((s, i) => s + i.subtotal, 0));
     const orderTax = round2(Number(body.orderTax) || 0);
     const discount = round2(Number(body.discount) || 0);
@@ -709,6 +713,7 @@ async function createSalesReturnInTransaction(session, body, options = {}) {
         status: body.status || 'Pending',
         paymentStatus: body.paymentStatus || 'Unpaid',
         items,
+        restocksPurchases: true,
         orderTax,
         discount,
         shipping,
