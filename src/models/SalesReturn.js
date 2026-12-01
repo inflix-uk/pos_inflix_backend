@@ -13,7 +13,11 @@ const salesReturnItemSchema = new mongoose.Schema({
     /** Where this line goes: restock (sellable), damaged, refurb, return_to_supplier */
     returnDestination: { type: String, enum: ['restock', 'damaged', 'refurb', 'return_to_supplier'], default: 'restock' },
     /** Snapshot at return time for COGS reversal; from original sale line unit_cost_at_sale. */
-    unit_cost_at_return: { type: Number, default: 0, min: 0 }
+    unit_cost_at_return: { type: Number, default: 0, min: 0 },
+    /** Non-serial units this line put back on a purchase line (0 for returns made before this was tracked). */
+    restockedQty: { type: Number, default: 0, min: 0 },
+    restockPurchaseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Purchase', default: null },
+    restockPurchaseItemId: { type: mongoose.Schema.Types.ObjectId, default: null }
 }, { _id: true });
 
 const salesReturnSchema = new mongoose.Schema({
@@ -32,6 +36,8 @@ const salesReturnSchema = new mongoose.Schema({
     paid: { type: Number, default: 0 },
     due: { type: Number, default: 0 },
     grandTotal: { type: Number, default: 0, min: 0 },
+    /** True when this return restocks non-serial purchase lines. False on older returns, which never did. */
+    restocksPurchases: { type: Boolean, default: false },
     /** Business event time (refund/return issued); stored UTC. When null, use date or createdAt. */
     occurredAt: { type: Date, default: null },
     /** Location where return was recorded (nullable for legacy). Set from linked sale when linkedInvoiceRef present, else from request. */

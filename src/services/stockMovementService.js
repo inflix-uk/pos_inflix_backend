@@ -5,7 +5,8 @@
  *
  * There is no single stock ledger to read: selling a non-serial item lowers `quantity` on the
  * purchase line itself, so a purchase no longer says how much was originally received. Received is
- * therefore rebuilt: remaining + sold + returned to supplier + transferred out - later quantity edits.
+ * therefore rebuilt: remaining + sold - put back by customer returns + returned to supplier
+ * + transferred out - later quantity edits.
  *
  * Editing a purchase regenerates its line _ids, so a sale can point at a line that no longer exists.
  * Those are matched to the purchase instead of the line, using the cost stored on the sale.
@@ -147,11 +148,11 @@ async function getStockMovement({ tenantId, start, end, locationIds = null, prod
     const inRange = { $gte: start, $lt: end };
     const editQuery = { entityType: 'Purchase', action: 'ADJUSTMENT', 'changes.kind': QUANTITY_EDIT_KIND, 'changes.tenantId': tenantId };
 
-    const [received, sales, salesReturns, supplierReturns, repairsBack, edits, adjustments, transfers] = await Promise.all([
+    const [received, sales, allSalesReturns, supplierReturns, repairsBack, edits, adjustments, transfers] = await Promise.all([
         Purchase.find({ tenantId, date: inRange }).select(PURCHASE_FIELDS).lean(),
         Sale.find({ tenantId, status: { $ne: 'voided' }, type: { $ne: 'repair' }, ...datedBetween('createdAt', start, end) })
             .select('items locationId').lean(),
-        SalesReturn.find({ tenantId, ...datedBetween('date', start, end) }).select('items locationId').lean(),
+        SalesReturn.find({ tenantId, ...datedBetween('date', start, end) }).select('items locationId linkedInvoiceRef restocksPurchases').lean(),
         PurchaseReturn.find({ tenantId, date: inRange }).select('purchase items').lean(),
         SerialHistory.find({ eventType: 'received_from_repair', createdAt: inRange }).select('serialNumber referenceId').lean(),
         AuditLog.find({ ...editQuery, performedAt: inRange }).select('changes').lean(),
@@ -165,6 +166,8 @@ async function getStockMovement({ tenantId, start, end, locationIds = null, prod
             }).lean()
             : [],
     ]);
+
+    const salesReturns = await dropReturnsOfVoidedSales(allSalesReturns, tenantId);
 
     // Purchases behind each movement (cost and branch)
     const repairReturnIds = [...new Set(repairsBack.map((h) => idStr(h.referenceId)).filter(Boolean))];
@@ -311,6 +314,21 @@ async function getStockMovement({ tenantId, start, end, locationIds = null, prod
     return { ...totals.result(), currency: mainCurrency([...purchaseById.values()]) };
 }
 
+/** Voiding a sale gives back all its units and removes it from the report, so its returns must go too. */
+async function dropReturnsOfVoidedSales(returns, tenantId) {
+    const refs = [...new Set(returns.map((r) => String(r.linkedInvoiceRef || '').trim()).filter(Boolean))];
+    if (refs.length === 0) return returns;
+    const sales = await Sale.find({ tenantId, reference: { $in: refs } }).select('reference status').lean();
+    const statusByRef = new Map(sales.map((s) => [s.reference, s.status]));
+    return returns.filter((r) => {
+        const ref = String(r.linkedInvoiceRef || '').trim();
+        if (!ref) return true;
+        // Permanently deleted sale: only drop returns known to have restocked.
+        if (!statusByRef.has(ref)) return !r.restocksPurchases;
+        return statusByRef.get(ref) !== 'voided';
+    });
+}
+
 /** Add each purchase's originally received units. */
 async function addReceived(totals, purchases, tenantId, editQuery) {
     if (purchases.length === 0) return;
@@ -318,7 +336,7 @@ async function addReceived(totals, purchases, tenantId, editQuery) {
     const idStrings = ids.map(String);
     const firstCreated = purchases.reduce((m, p) => (p.createdAt && p.createdAt < m ? p.createdAt : m), new Date());
 
-    const [sold, returned, edits, dispatched] = await Promise.all([
+    const [sold, returned, edits, dispatched, restocks] = await Promise.all([
         // Stock can only be sold after its purchase was saved, which bounds the scan.
         Sale.aggregate([
             { $match: { tenantId, status: { $ne: 'voided' }, createdAt: { $gte: firstCreated } } },
@@ -336,6 +354,8 @@ async function addReceived(totals, purchases, tenantId, editQuery) {
         AuditLog.find({ ...editQuery, entityId: { $in: idStrings } }).select('entityId changes').lean(),
         StockTransfer.find({ tenantId, status: { $in: ['Dispatched', 'Received'] }, 'lines.purchaseId': { $in: ids } })
             .select('lines fromLocationId').lean(),
+        SalesReturn.find({ tenantId, 'items.restockPurchaseId': { $in: ids } })
+            .select('items locationId linkedInvoiceRef restocksPurchases').lean(),
     ]);
 
     /** purchaseId -> units that were received but are no longer on the line */
@@ -363,6 +383,16 @@ async function addReceived(totals, purchases, tenantId, editQuery) {
         const c = e.changes;
         // Edits are their own dated movement, so take them back out of the purchase.
         note(String(e.entityId), { itemId: idStr(c.itemId), quantity: num(c.before) - num(c.after), cost: num(c.unitCost), branch: c.locationId });
+    }
+    for (const r of await dropReturnsOfVoidedSales(restocks, tenantId)) {
+        for (const it of r.items || []) {
+            if (it.restockedQty > 0) {
+                note(idStr(it.restockPurchaseId), {
+                    itemId: idStr(it.restockPurchaseItemId), quantity: -it.restockedQty,
+                    cost: num(it.unit_cost_at_return), branch: r.locationId,
+                });
+            }
+        }
     }
     for (const t of dispatched) {
         for (const l of t.lines || []) {
