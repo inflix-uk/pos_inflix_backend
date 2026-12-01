@@ -97,32 +97,6 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Diagnostic: confirm every model schema is registered in the per-tenant registry
-// AND on the resolved tenant DB. Use this when debugging populate-returns-raw-id
-// issues — it tells you instantly if the registry is missing a schema or if the
-// tenant DB is missing one.
-app.get('/api/debug/models', (req, res) => {
-    const mongoose = require('mongoose');
-    const tenantContext = require('./lib/tenantContext');
-    const { getRegisteredModelNames } = require('./lib/tenantModel');
-    const registry = getRegisteredModelNames();
-    const store = tenantContext.getStore();
-    const tenantDb = (store && store.tenantDb) ? store.tenantDb : mongoose.connection;
-    const dbName = tenantDb.name || tenantDb.db?.databaseName || '-';
-    const onTenantDb = Object.keys(tenantDb.models || {}).sort();
-    const missingFromTenant = registry.filter((n) => !onTenantDb.includes(n));
-    res.json({
-        success: true,
-        database: dbName,
-        registryCount: registry.length,
-        tenantDbCount: onTenantDb.length,
-        registry,
-        onTenantDb,
-        missingFromTenantDb: missingFromTenant,
-        allOk: missingFromTenant.length === 0,
-    });
-});
-
 // Resolve tenant from hostname (subdomain → DB) before any route handler
 app.set('trust proxy', true);
 app.use(tenantResolver);
