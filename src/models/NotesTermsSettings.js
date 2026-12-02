@@ -213,10 +213,10 @@ const notesTermsSettingsSchema = new mongoose.Schema({
         maxlength: [5000, 'Trade-in terms cannot exceed 5000 characters'],
         default: defaultTradeInTerms
     },
-    /** Which A4 PDF layout is used when printing/downloading from sales (dispatch vs business). */
+    /** Which A4 PDF layout is used when printing/downloading from sales (dispatch, compact dispatch, or business). */
     a4InvoiceTemplate: {
         type: String,
-        enum: ['dispatch', 'business'],
+        enum: ['dispatch', 'compact', 'business'],
         default: 'dispatch'
     },
     createdBy: {
