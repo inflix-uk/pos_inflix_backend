@@ -17,6 +17,7 @@ const { purchasePartyLabel } = require('../utils/supplierDisplay');
 const cache = require('../lib/cache');
 const TTL = require('../lib/cacheTTL');
 const { formatProductName } = require('../utils/formatProductName');
+const { serialLookupCandidates } = require('../utils/serialUtil');
 
 const PRODUCT_CACHE_NAMESPACES = ['products:list', 'products:byId', 'products:lowStock', 'products:expired', 'products:expiringSoon'];
 async function invalidateProductCaches(tenantId) {
@@ -126,8 +127,10 @@ exports.getSerialHistory = asyncHandler(async (req, res) => {
     }
 
     // Find purchases containing this serial (exact match only - no regex fallback to avoid false matches)
-    // Use exact match to prevent random numbers from matching partial serials
-    const serialNormalized = serialNumber.trim();
+    // Use exact match to prevent random numbers from matching partial serials.
+    // When the serial as entered has no record, try its known mis-scan forms (upper case, Apple "S"
+    // prefix, Y/Z swapped by a German keyboard layout) — each still an exact match — and use the first one on record.
+    const serialNormalized = await resolveRecordedSerial(serialNumber.trim(), tenantId);
     let purchasesWithSerial = await Purchase.find({ tenantId, 'items.imeis': serialNormalized })
         .populate('supplier', 'name contactPerson')
         .populate('account', 'name contactPerson contactName')
@@ -391,17 +394,35 @@ exports.getSerialHistory = asyncHandler(async (req, res) => {
     // `found: false` = no purchase, sale or history has this exact serial (usually mistyped or mis-scanned),
     // as opposed to a known serial that is out of stock. Status stays 'not_in_stock' for older clients.
     const found = !hasNoRecords;
+    // `serialNumber` is the serial on record; `searchedAs` is what was scanned when that differs.
+    const searchedAs = serialNormalized !== serialNumber ? serialNumber : undefined;
     res.status(200).json({
         success: true,
-        serialNumber,
+        serialNumber: serialNormalized,
+        searchedAs,
         status, // This will be 'not_in_stock' for random numbers
         found,
         origin: origin || null,
         sales: sales || [],
         movements: movements || [],
-        data: { serialNumber, status, found, origin: origin || null, sales: sales || [], movements: movements || [] }
+        data: { serialNumber: serialNormalized, searchedAs, status, found, origin: origin || null, sales: sales || [], movements: movements || [] }
     });
 });
+
+/** First of the serial's lookup candidates that any purchase, sale or history row has; the serial itself if none. */
+async function resolveRecordedSerial(serial, tenantId) {
+    const candidates = serialLookupCandidates(serial);
+    for (const candidate of candidates) {
+        const hits = await Promise.all([
+            Purchase.exists({ tenantId, 'items.imeis': candidate }),
+            Sale.exists({ tenantId, 'items.serialNumbers': candidate }),
+            SoldSerial.exists({ serialNumber: candidate }),
+            SerialHistory.exists({ serialNumber: candidate }),
+        ]);
+        if (hits.some(Boolean)) return candidate;
+    }
+    return serial;
+}
 
 // @desc    Get products by barcodes (batch lookup for rate list -> ProductGroupPrice mapping)
 // @route   GET /api/products/by-barcodes

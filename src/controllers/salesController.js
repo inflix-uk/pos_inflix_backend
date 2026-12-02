@@ -26,6 +26,7 @@ const {
     invalidateForSalesCache,
 } = require('./purchaseController');
 const { getTenantIdFromReq } = require('../middleware/auth');
+const { serialLookupCandidates } = require('../utils/serialUtil');
 const { findActiveSoldSerialsAmong } = require('../utils/activeSoldSerialQueries');
 const { findBlockingReturnedToSupplierAmong } = require('../utils/returnedToSupplierQueries');
 const { enrichSaleItemsFromPurchase } = require('../utils/enrichSaleItemsFromPurchase');
@@ -1932,12 +1933,18 @@ exports.getReturnLines = asyncHandler(async (req, res) => {
 // @route   GET /api/sales/find-by-serial/:serial
 // @access  Private
 exports.getFindBySerial = asyncHandler(async (req, res) => {
-    const serial = (req.params.serial || '').trim();
-    if (!serial) {
+    const scanned = (req.params.serial || '').trim();
+    if (!scanned) {
         return res.status(400).json({ success: false, message: 'Serial number is required' });
     }
     const tenantId = getTenantIdFromReq(req);
-    const sold = await SoldSerial.findOne({ serialNumber: serial, status: { $ne: 'returned' } }).populate('saleId').lean();
+    // Exact serial first, then its mis-scan forms (upper case, Apple "S" prefix, Y/Z swapped by a German layout).
+    let serial = scanned;
+    let sold = null;
+    for (const candidate of serialLookupCandidates(scanned)) {
+        sold = await SoldSerial.findOne({ serialNumber: candidate, status: { $ne: 'returned' } }).populate('saleId').lean();
+        if (sold) { serial = candidate; break; }
+    }
     if (!sold || !sold.saleId) {
         return res.status(404).json({
             success: false,
