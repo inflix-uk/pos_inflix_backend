@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Purchase = require('../models/Purchase');
 const Supplier = require('../models/Supplier');
 const Customer = require('../models/Customer');
@@ -2156,7 +2157,7 @@ async function createPurchaseRecord(req, opts = {}) {
     invalidateTypeaheadCache(tenantId);
     exports.invalidateStockPurchasesCache(tenantId);
     exports.invalidateStockSerialSetCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
     // Populate the StockItem index for the new purchase (denormalized read model).
     stockItemService.rebuildForPurchase(populated).catch(() => {});
 
@@ -2186,6 +2187,32 @@ async function syncPurchaseLedgerDate(purchaseId, beforeDate, afterDate) {
     await LedgerEntry.updateMany(
         { referenceId: purchaseId, type: 'purchase', deletedAt: null },
         { $set: { date: next } }
+    );
+}
+
+const idOf = (v) => (v && v._id ? v._id : v) || null;
+const roundMoney = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+/**
+ * The supplier statement reads a purchase from its ledger lines, not from the purchase itself, so an
+ * edit must carry the new total (and a changed supplier) onto those lines. Only existing lines are
+ * updated; none are created, so old purchases that never had a ledger line stay as they are.
+ */
+async function syncPurchaseLedgerAmount(purchase) {
+    if (!purchase || !purchase._id) return;
+    await LedgerEntry.updateMany(
+        { referenceId: purchase._id, type: 'purchase', deletedAt: null },
+        { $set: { amount: roundMoney(purchase.grandTotal) } }
+    );
+}
+
+async function syncPurchaseLedgerSupplier(purchaseId, before, after) {
+    const prev = idOf(before && (before.supplier || before.account));
+    const next = idOf(after && (after.supplier || after.account));
+    if (!next || (prev && String(prev) === String(next))) return;
+    await LedgerEntry.updateMany(
+        { referenceId: purchaseId, accountType: 'supplier', type: { $in: ['purchase', 'payment_out'] }, deletedAt: null },
+        { $set: { accountId: next } }
     );
 }
 
@@ -2265,6 +2292,8 @@ exports.updatePurchase = asyncHandler(async (req, res) => {
         reindexSerialsFromPurchases(editedSerials, tenantId).catch(() => {});
     }
     await syncPurchaseLedgerDate(purchase._id, beforeSnapshot.date, purchase.date);
+    if (req.body.items && req.body.items.length > 0) await syncPurchaseLedgerAmount(purchase);
+    await syncPurchaseLedgerSupplier(purchase._id, beforeSnapshot, purchase);
 
     await auditService.logFromReq(req, 'Purchase', purchase._id, 'UPDATE', {
         before: beforeSnapshot,
@@ -2278,7 +2307,7 @@ exports.updatePurchase = asyncHandler(async (req, res) => {
     invalidateTypeaheadCache(tenantId);
     exports.invalidateStockPurchasesCache(tenantId);
     exports.invalidateStockSerialSetCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
     stockItemService.rebuildForPurchase(purchase).catch(() => {});
 
     const data = normalizePurchasesForResponse(purchase);
@@ -2334,6 +2363,7 @@ exports.updatePurchaseDetails = asyncHandler(async (req, res) => {
         .populate('items.category', 'name')
         .populate('items.subCategory', 'name');
     await syncPurchaseLedgerDate(updated._id, beforeSnapshot.date, updated.date);
+    await syncPurchaseLedgerSupplier(updated._id, beforeSnapshot, updated);
 
     await auditService.logFromReq(req, 'Purchase', updated._id, 'UPDATE', {
         before: beforeSnapshot,
@@ -2345,7 +2375,7 @@ exports.updatePurchaseDetails = asyncHandler(async (req, res) => {
     invalidateTypeaheadCache(tenantId);
     // Stock rows show the purchase's supplier and date.
     exports.invalidateStockPurchasesCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
     stockItemService.rebuildForPurchase(updated).catch(() => {});
 
     res.status(200).json({ success: true, data: normalizePurchasesForResponse(updated) });
@@ -2487,7 +2517,7 @@ exports.updatePurchaseItemQuantity = asyncHandler(async (req, res) => {
     invalidateForSalesCache(tenantId);
     invalidateTypeaheadCache(tenantId);
     exports.invalidateStockPurchasesCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
 
     const updated = await Purchase.findOne({ _id: purchaseId, tenantId })
         .populate('supplier', 'name contactPerson')
@@ -2563,6 +2593,7 @@ exports.deletePurchaseItem = asyncHandler(async (req, res) => {
     purchase.grandTotal = grandTotal;
 
     await purchase.save();
+    await syncPurchaseLedgerAmount(purchase);
 
     await auditService.logFromReq(req, 'Purchase', purchaseId, 'UPDATE', {
         action: 'delete_item',
@@ -2582,7 +2613,7 @@ exports.deletePurchaseItem = asyncHandler(async (req, res) => {
     invalidateForSalesCache(tenantId);
     invalidateTypeaheadCache(tenantId);
     exports.invalidateStockPurchasesCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
 
     const updated = await Purchase.findOne({ _id: purchaseId, tenantId })
         .populate('supplier', 'name contactPerson')
@@ -2733,11 +2764,30 @@ exports.deletePurchase = asyncHandler(async (req, res) => {
         });
     }
 
-    await purchase.deleteOne();
+    const beforeSnapshot = purchase.toObject();
+
+    // The purchase and its supplier ledger lines (the purchase line and any payment taken with it)
+    // go together: otherwise the supplier statement keeps showing a purchase that no longer exists.
+    // Ledger lines are soft-deleted so the history stays auditable.
+    const session = await mongoose.startSession();
+    try {
+        await session.withTransaction(async () => {
+            await LedgerEntry.updateMany(
+                { referenceId: purchase._id, accountType: 'supplier', type: { $in: ['purchase', 'payment_out'] }, deletedAt: null },
+                { $set: { deletedAt: new Date(), deletedBy: req.user?._id || req.user?.id || null } },
+                { session }
+            );
+            await purchase.deleteOne({ session });
+        });
+    } finally {
+        await session.endSession();
+    }
+
+    await auditService.logFromReq(req, 'Purchase', purchase._id, 'DELETE', { before: beforeSnapshot });
 
     invalidateForSalesCache(tenantId);
     invalidateTypeaheadCache(tenantId);
-    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list'], tenantId);
+    await cache.bumpMany(['purchases:list', 'purchases:stock-list', 'paymentAccounts:list', 'accounts:list', 'accounts:statement'], tenantId);
     stockItemService.removeForPurchase(tenantId, purchase._id).catch(() => {});
 
     res.status(200).json({
