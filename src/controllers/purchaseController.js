@@ -2194,18 +2194,11 @@ const idOf = (v) => (v && v._id ? v._id : v) || null;
 const roundMoney = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 /**
- * The supplier statement reads a purchase from its ledger lines, not from the purchase itself, so an
- * edit must carry the new total (and a changed supplier) onto those lines. Only existing lines are
- * updated; none are created, so old purchases that never had a ledger line stay as they are.
+ * The supplier statement reads a purchase from its ledger lines, so moving a purchase to another
+ * supplier must move those lines too. The amount is deliberately NOT synced from grandTotal: a
+ * non-serial line's quantity is live stock (sales and supplier returns reduce it), so grandTotal is
+ * the value of what's left in stock, not what was owed to the supplier.
  */
-async function syncPurchaseLedgerAmount(purchase) {
-    if (!purchase || !purchase._id) return;
-    await LedgerEntry.updateMany(
-        { referenceId: purchase._id, type: 'purchase', deletedAt: null },
-        { $set: { amount: roundMoney(purchase.grandTotal) } }
-    );
-}
-
 async function syncPurchaseLedgerSupplier(purchaseId, before, after) {
     const prev = idOf(before && (before.supplier || before.account));
     const next = idOf(after && (after.supplier || after.account));
@@ -2292,7 +2285,6 @@ exports.updatePurchase = asyncHandler(async (req, res) => {
         reindexSerialsFromPurchases(editedSerials, tenantId).catch(() => {});
     }
     await syncPurchaseLedgerDate(purchase._id, beforeSnapshot.date, purchase.date);
-    if (req.body.items && req.body.items.length > 0) await syncPurchaseLedgerAmount(purchase);
     await syncPurchaseLedgerSupplier(purchase._id, beforeSnapshot, purchase);
 
     await auditService.logFromReq(req, 'Purchase', purchase._id, 'UPDATE', {
@@ -2593,7 +2585,6 @@ exports.deletePurchaseItem = asyncHandler(async (req, res) => {
     purchase.grandTotal = grandTotal;
 
     await purchase.save();
-    await syncPurchaseLedgerAmount(purchase);
 
     await auditService.logFromReq(req, 'Purchase', purchaseId, 'UPDATE', {
         action: 'delete_item',
