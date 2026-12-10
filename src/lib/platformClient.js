@@ -1,8 +1,17 @@
 /**
  * Server-to-server client for Platform tenant APIs (entitlements + events).
  * Used only when PLATFORM_BASE_URL and PLATFORM_SHARED_SECRET are set.
+ * The tenant is taken from the current request context, so one POS deployment serves all shops.
  */
 const config = require('../config');
+const tenantContext = require('./tenantContext');
+
+/** Shop for the current request (AsyncLocalStorage), falling back to TENANT_ID for dev/scripts. */
+function currentTenantId(explicit) {
+    if (explicit) return explicit;
+    const store = tenantContext.getStore();
+    return (store && store.tenantId) || config.tenantId || 'default';
+}
 
 const TIMEOUT_MS = config.platformTimeoutMs || 5000;
 
@@ -11,9 +20,9 @@ function getBaseUrl() {
     return url || null;
 }
 
-function getHeaders() {
+function getHeaders(tenantIdArg) {
     const secret = config.platformSharedSecret || '';
-    const tenantId = config.tenantId || 'default';
+    const tenantId = currentTenantId(tenantIdArg);
     return {
         'Content-Type': 'application/json',
         'X-Platform-Secret': secret,
@@ -25,20 +34,21 @@ function getHeaders() {
  * GET /api/tenant/entitlements
  * @returns {Promise<{ planKey: string, enabledFeatures: Record<string, boolean>, limits: Record<string, number|null>, usage: Record<string, number> }>}
  */
-async function fetchPlatformEntitlements() {
+async function fetchPlatformEntitlements(tenantIdArg) {
+    const tenantId = currentTenantId(tenantIdArg);
     const baseUrl = getBaseUrl();
     if (!baseUrl) {
         const err = new Error('Platform not configured');
         err.code = 'PLATFORM_NOT_CONFIGURED';
         throw err;
     }
-    const url = `${baseUrl}/api/tenant/entitlements?tenantId=${encodeURIComponent(config.tenantId || 'default')}`;
+    const url = `${baseUrl}/api/tenant/entitlements?tenantId=${encodeURIComponent(tenantId)}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
         const res = await fetch(url, {
             method: 'GET',
-            headers: getHeaders(),
+            headers: getHeaders(tenantId),
             signal: controller.signal
         });
         clearTimeout(timeoutId);
@@ -96,9 +106,10 @@ async function fetchPlatformEntitlements() {
 async function postPlatformEvent(type, delta = 1, meta = {}) {
     const baseUrl = getBaseUrl();
     if (!baseUrl) return;
+    const tenantId = currentTenantId();
     const url = `${baseUrl}/api/tenant/events`;
     const body = JSON.stringify({
-        tenantId: config.tenantId || 'default',
+        tenantId,
         type,
         delta,
         meta: meta || {}
@@ -109,7 +120,7 @@ async function postPlatformEvent(type, delta = 1, meta = {}) {
         try {
             const res = await fetch(url, {
                 method: 'POST',
-                headers: getHeaders(),
+                headers: getHeaders(tenantId),
                 body,
                 signal: controller.signal
             });
@@ -150,5 +161,6 @@ module.exports = {
     postPlatformEvent,
     isPlatformConfigured,
     getHeaders,
-    getBaseUrl
+    getBaseUrl,
+    currentTenantId
 };

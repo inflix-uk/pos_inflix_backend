@@ -191,7 +191,8 @@ exports.login = asyncHandler(async (req, res) => {
     // Check if tenant is suspended (before issuing token)
     // When platform is configured, use platform status (source of truth); otherwise check local Tenant
     const config = require('../config');
-    const tenantId = user.tenantId || 'default';
+    // The shop being logged into (resolved from the request), not whatever the user record says.
+    const tenantId = req.tenantId || user.tenantId || 'default';
     let isSuspended = false;
     if (config.platformBaseUrl) {
         try {
@@ -204,7 +205,7 @@ exports.login = asyncHandler(async (req, res) => {
     }
     if (!isSuspended) {
         // Check inflix_master first (Platform source of truth), then native DB fallback
-        const masterDb = mongoose.connection.client.db('inflix_master');
+        const masterDb = mongoose.connection.client.db(require('../config').masterDbName);
         let tenant = await masterDb.collection('tenants').findOne(
             { tenantId },
             { projection: { status: 1 } }
@@ -242,10 +243,10 @@ exports.login = asyncHandler(async (req, res) => {
     // takes effect on the very next request the client makes.
     try {
         rbacService.invalidateUserCache(user._id);
-        entitlementsService.invalidateEntitlementsCache(user.tenantId);
-        platformEntitlementsCache.invalidate();
-        invalidateAuthCaches(user._id, user.tenantId);
-        console.log(`[login] caches invalidated for user=${user._id} tenantId=${user.tenantId}`);
+        entitlementsService.invalidateEntitlementsCache(tenantId);
+        platformEntitlementsCache.invalidate(tenantId);
+        invalidateAuthCaches(user._id, tenantId);
+        console.log(`[login] caches invalidated for user=${user._id} tenantId=${tenantId}`);
     } catch (cacheErr) {
         console.warn('[login] cache invalidation failed (non-fatal):', cacheErr.message);
     }
@@ -346,7 +347,9 @@ exports.platformCallback = asyncHandler(async (req, res) => {
     if (payload.purpose !== 'tenant_login' || !payload.tenantId || !payload.email) {
         return res.status(400).json({ success: false, message: 'Invalid token payload' });
     }
-    if (payload.tenantId !== config.tenantId) {
+    // The shop is the one this request was made from (subdomain), not a per-deployment env var.
+    const tenantId = req.tenantId || config.tenantId;
+    if (payload.tenantId !== tenantId) {
         return res.status(403).json({ success: false, message: 'Token is for a different tenant' });
     }
     const email = String(payload.email).toLowerCase().trim();
@@ -367,15 +370,15 @@ exports.platformCallback = asyncHandler(async (req, res) => {
         } catch (_) { /* fall back to local */ }
     }
     if (!isSuspended) {
-        const masterDb = mongoose.connection.client.db('inflix_master');
+        const masterDb = mongoose.connection.client.db(require('../config').masterDbName);
         let tenant = await masterDb.collection('tenants').findOne(
-            { tenantId: config.tenantId },
+            { tenantId },
             { projection: { status: 1 } }
         ).catch(() => null);
         if (!tenant) {
             const nativeDb = mongoose.connection.client.db();
             tenant = await nativeDb.collection('tenants').findOne(
-                { tenantId: config.tenantId },
+                { tenantId },
                 { projection: { status: 1 } }
             );
         }

@@ -46,6 +46,9 @@ function extractSubdomain(host) {
  * For localhost/dev, req.resolvedTenant is null (fallback to user.tenantId in getTenantIdFromReq).
  */
 async function resolveTenantFromHost(req, res, next) {
+    // The app-level tenantResolver (middleware/tenantResolver.js) already resolved and
+    // validated the tenant against the platform registry. Do not re-derive it here.
+    if (req.tenantId !== undefined && req.resolvedTenant !== undefined) return next();
     try {
         // 0. Explicit tenant from frontend or Next.js proxy (backend on a separate host)
         const headerTenant = (req.headers['x-tenant-id'] || '').trim().toLowerCase();

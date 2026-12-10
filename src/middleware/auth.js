@@ -7,16 +7,21 @@ const rbacService = require('../services/rbacService');
 const activityLogService = require('../services/activityLogService');
 
 // ── User cache: avoids User.findById() on every request (30s TTL) ──
+// Keyed by tenant + user id: one API process serves every shop, so a user id cached for
+// shop A must never satisfy a lookup made for shop B.
 const _userCache = new Map();
 const USER_CACHE_TTL_MS = 30 * 1000;
 
-function getCachedUser(userId) {
-    const entry = _userCache.get(String(userId));
+function userCacheKey(tenantId, userId) {
+    return `${tenantId || 'default'}:${String(userId)}`;
+}
+function getCachedUser(tenantId, userId) {
+    const entry = _userCache.get(userCacheKey(tenantId, userId));
     if (entry && Date.now() < entry.expiresAt) return entry.data;
     return null;
 }
-function setCachedUser(userId, data) {
-    _userCache.set(String(userId), { data, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+function setCachedUser(tenantId, userId, data) {
+    _userCache.set(userCacheKey(tenantId, userId), { data, expiresAt: Date.now() + USER_CACHE_TTL_MS });
     if (_userCache.size > 200) {
         const oldest = _userCache.keys().next().value;
         _userCache.delete(oldest);
@@ -42,14 +47,22 @@ const protect = async (req, res, next) => {
     try {
         const _t0 = Date.now();
         const decoded = jwt.verify(token, config.jwtSecret);
-        const cachedUser = getCachedUser(decoded.id);
+        // Tokens carry the shop they were issued for (tid). A token from shop A is useless on shop B.
+        if (decoded.tid && req.tenantId && decoded.tid !== req.tenantId) {
+            return res.status(401).json({
+                success: false,
+                message: 'This login belongs to a different shop. Please sign in again.',
+                code: 'TENANT_TOKEN_MISMATCH'
+            });
+        }
+        const cachedUser = getCachedUser(req.tenantId, decoded.id);
         if (cachedUser) {
             req.user = { ...cachedUser };
         } else {
             const dbUser = await User.findById(decoded.id)
                 .select('name email isActive roles role assignedLocationIds defaultLocationId tenantId preferredRetailModeEnabled')
                 .lean();
-            if (dbUser) setCachedUser(decoded.id, dbUser);
+            if (dbUser) setCachedUser(req.tenantId, decoded.id, dbUser);
             req.user = dbUser;
         }
         const _t1 = Date.now();
@@ -111,7 +124,7 @@ const protect = async (req, res, next) => {
                     } catch (_) { /* fall back to local */ }
                 }
                 if (!isSuspended) {
-                    const masterDb = mongoose.connection.client.db('inflix_master');
+                    const masterDb = mongoose.connection.client.db(config.masterDbName);
                     let tenant = await masterDb.collection('tenants').findOne(
                         { tenantId },
                         { projection: { status: 1 } }
@@ -293,7 +306,7 @@ const requireTenantActive = async (req, res, next) => {
             } catch (_) { /* fall back to local */ }
         }
         if (!isSuspended) {
-            const masterDb = mongoose.connection.client.db('inflix_master');
+            const masterDb = mongoose.connection.client.db(config.masterDbName);
             let tenant = await masterDb.collection('tenants').findOne(
                 { tenantId },
                 { projection: { status: 1 } }
@@ -329,6 +342,7 @@ const optionalProtect = async (req, res, next) => {
     if (!token) return next();
     try {
         const decoded = jwt.verify(token, config.jwtSecret);
+        if (decoded.tid && req.tenantId && decoded.tid !== req.tenantId) return next();
         const user = await User.findById(decoded.id)
             .select('name email isActive roles role assignedLocationIds defaultLocationId tenantId preferredRetailModeEnabled');
         if (user && user.isActive) {
@@ -340,7 +354,12 @@ const optionalProtect = async (req, res, next) => {
 };
 
 function invalidateAuthCaches(userId, tenantId) {
-    if (userId != null) _userCache.delete(String(userId));
+    if (userId != null) {
+        const suffix = ':' + String(userId);
+        for (const key of _userCache.keys()) {
+            if (key.endsWith(suffix)) _userCache.delete(key);
+        }
+    }
     if (tenantId != null && protect._suspensionCache) protect._suspensionCache.delete(`_susp_${tenantId}`);
 }
 

@@ -32,6 +32,7 @@
     "db:ensure-indexes": "node src/scripts/ensure-indexes.js",
     "db:verify-ledger": "node src/scripts/verify-ledger-balance.js",
     "db:rebuild-daily-metrics": "node src/scripts/rebuild-daily-metrics.js",
+    "tenants:audit": "node src/scripts/tenants-audit.js",
     "test": "jest"
   },
   "keywords": [
