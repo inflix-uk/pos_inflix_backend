@@ -71,8 +71,12 @@ userSchema.methods.matchPassword = async function(enteredPassword) {
 };
 
 // Generate JWT token (include role for legacy; permissions resolved server-side)
+// tid = the shop this token was issued for; protect() rejects it on any other shop.
 userSchema.methods.getSignedJwtToken = function(isPlatformAdmin = false) {
-    return jwt.sign({ id: this._id, role: this.role, isPlatformAdmin }, config.jwtSecret, {
+    const store = require('../lib/tenantContext').getStore();
+    const payload = { id: this._id, role: this.role, isPlatformAdmin };
+    if (store && store.tenantId) payload.tid = store.tenantId;
+    return jwt.sign(payload, config.jwtSecret, {
         expiresIn: config.jwtExpire
     });
 };

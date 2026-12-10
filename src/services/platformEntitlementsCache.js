@@ -8,7 +8,8 @@ const config = require('../config');
 const TTL_MS = (config.platformEntitlementsCacheTtlSec || 60) * 1000;
 const MAX_STALE_MS = (config.platformEntitlementsMaxStaleSec || 900) * 1000;
 
-let cached = null; // { value, fetchedAt }
+// Per-shop cache: tenantId -> { value, fetchedAt }. One process serves every tenant.
+const cacheByTenant = new Map();
 
 /**
  * Get entitlements: from cache if fresh, else fetch from platform.
@@ -24,15 +25,16 @@ async function getEntitlements(opts = {}) {
         err.code = 'PLATFORM_NOT_CONFIGURED';
         throw err;
     }
+    const tenantId = platformClient.currentTenantId(opts && opts.tenantId);
+    const cached = cacheByTenant.get(tenantId);
     const now = Date.now();
     const forceRefresh = opts && opts.forceRefresh === true;
     if (!forceRefresh && cached && (now - cached.fetchedAt) < TTL_MS) {
         return cached.value;
     }
     try {
-        const value = await platformClient.fetchPlatformEntitlements();
-        if (!forceRefresh) cached = { value, fetchedAt: now };
-        else cached = { value, fetchedAt: now }; // still update cache so next normal read is fresh
+        const value = await platformClient.fetchPlatformEntitlements(tenantId);
+        cacheByTenant.set(tenantId, { value, fetchedAt: now });
         return value;
     } catch (e) {
         if (forceRefresh) throw e; // suspension check must have fresh status, don't use stale
@@ -50,8 +52,9 @@ async function getEntitlements(opts = {}) {
 /**
  * Invalidate cache (e.g. after config change in tests).
  */
-function invalidate() {
-    cached = null;
+function invalidate(tenantId) {
+    if (tenantId) cacheByTenant.delete(tenantId);
+    else cacheByTenant.clear();
 }
 
 module.exports = {

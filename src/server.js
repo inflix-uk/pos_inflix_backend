@@ -45,8 +45,9 @@ app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Enable CORS with multiple origins support
 const allowedOrigins = (process.env.CORS_ORIGIN || '*').split(',').map(o => o.trim()).filter(Boolean);
-// Optional: allow any tenant frontend on this domain (e.g. https://gnr.inflix.uk when CORS_TENANT_DOMAIN=inflix.uk)
-const corsTenantDomain = (process.env.CORS_TENANT_DOMAIN || '').trim().toLowerCase();
+// Every shop frontend (https://<shop>.inflix.uk) may call this API. Defaults to TENANT_URL_DOMAIN,
+// so a new shop never needs a CORS change. Unknown shops are still rejected by tenantResolver.
+const corsTenantDomain = (process.env.CORS_TENANT_DOMAIN || require('./config').tenantUrlDomain || '').trim().toLowerCase();
 const isDev = process.env.NODE_ENV !== 'production';
 app.use(cors({
     origin: (origin, callback) => {
@@ -62,8 +63,9 @@ app.use(cors({
             if (isDev && (host === 'localhost' || host === '127.0.0.1')) {
                 return callback(null, true);
             }
-            // Allow any subdomain of CORS_TENANT_DOMAIN (http or https, e.g. gnr.inflix.uk)
-            if (corsTenantDomain && (host === corsTenantDomain || host.endsWith('.' + corsTenantDomain))) {
+            // Allow any subdomain of the tenant domain (https only in production)
+            const protoOk = isDev || new URL(origin).protocol === 'https:';
+            if (protoOk && corsTenantDomain && (host === corsTenantDomain || host.endsWith('.' + corsTenantDomain))) {
                 return callback(null, true);
             }
         } catch (_) { /* ignore */ }
@@ -106,6 +108,15 @@ app.use((req, res, next) => {
     res.set('Vary', 'Origin');
     res.set('Cache-Control', 'no-store');
     next();
+});
+
+// Public: which shop is this? Lets the login page say "shop not found" before anyone types.
+// Unknown shops never get here (tenantResolver answers 404 TENANT_NOT_FOUND).
+app.get('/api/shop', (req, res) => {
+    res.status(200).json({
+        success: true,
+        data: { shop: req.resolvedTenant ? req.tenantId : null, status: req.tenantStatus || 'active' }
+    });
 });
 
 // Log every request (route hit, status, duration, tenant, errors)
