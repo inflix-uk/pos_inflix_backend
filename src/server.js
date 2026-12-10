@@ -110,6 +110,15 @@ app.use((req, res, next) => {
     next();
 });
 
+// Public: which shop is this? Lets the login page say "shop not found" before anyone types.
+// Unknown shops never get here (tenantResolver answers 404 TENANT_NOT_FOUND).
+app.get('/api/shop', (req, res) => {
+    res.status(200).json({
+        success: true,
+        data: { shop: req.resolvedTenant ? req.tenantId : null, status: req.tenantStatus || 'active' }
+    });
+});
+
 // Log every request (route hit, status, duration, tenant, errors)
 app.use(requestLoggerMiddleware);
 
