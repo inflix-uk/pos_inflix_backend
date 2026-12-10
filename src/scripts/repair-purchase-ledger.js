@@ -5,12 +5,7 @@
  *     (the purchase credit and any payment taken with it), so the statement kept showing it and the
  *     amount payable stayed inflated.
  *       → those lines are soft-deleted (deletedAt set), exactly as a delete now does.
- *  2. Edited purchases: editing a purchase or removing an item changed its total but never the
- *     amount on its ledger line.
- *       → the ledger line's amount is set to the purchase total.
- *     Skipped (reported only) when the stored total doesn't match the purchase's own items, because
- *     then it isn't clear which figure is right.
- *  3. Purchases moved to another supplier: the ledger lines stayed on the old supplier.
+ *  2. Purchases moved to another supplier: the ledger lines stayed on the old supplier.
  *       → the lines are moved to the purchase's current supplier.
  *
  * Dry run by default: prints what would change and writes nothing. Re-running after --apply finds
@@ -19,7 +14,7 @@
  * Usage:
  *   node src/scripts/repair-purchase-ledger.js --tenant tbm                 # dry run, one tenant
  *   node src/scripts/repair-purchase-ledger.js --tenant tbm --apply         # write changes
- *   node src/scripts/repair-purchase-ledger.js --tenant tbm --only deleted  # one kind: deleted|amount|supplier
+ *   node src/scripts/repair-purchase-ledger.js --tenant tbm --only deleted  # one kind: deleted|supplier
  *   node src/scripts/repair-purchase-ledger.js                              # dry run, all tenants
  * Requires: MONGODB_URI
  */
@@ -38,7 +33,9 @@ const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const EPS = 0.005;
 const money = (n) => `£${round2(n).toFixed(2)}`;
 const idOf = (v) => (v && v._id ? v._id : v) || null;
-const KINDS = ['deleted', 'amount', 'supplier'];
+const KINDS = ['deleted', 'supplier'];
+// Amounts are never repaired: a purchase's grandTotal tracks stock left (sales and returns reduce
+// non-serial quantities), so it is not what was owed and must not overwrite the ledger.
 
 function parseArgs(argv) {
     const args = { apply: false, tenant: null, only: null };
@@ -54,24 +51,9 @@ function parseArgs(argv) {
     return args;
 }
 
-/** Same total the purchase controller computes from items. */
-function itemsTotal(purchase) {
-    let total = 0;
-    for (const it of purchase.items || []) {
-        if (it.isOtherItem) {
-            const q = Number(it.quantity);
-            total += (Number(it.purchasePrice) || 0) * (Number.isFinite(q) && q > 0 ? q : 1);
-        } else {
-            const n = Array.isArray(it.imeis) && it.imeis.length ? it.imeis.length : 1;
-            total += (Number(it.purchasePrice) || 0) * n;
-        }
-    }
-    return round2(total);
-}
-
 /** Plans every change for the current tenant without writing. */
 async function planTenant(only) {
-    const plan = { softDelete: [], setAmount: [], moveSupplier: [], notes: [], warnings: [], suppliers: new Map() };
+    const plan = { softDelete: [], moveSupplier: [], notes: [], warnings: [], suppliers: new Map() };
     const want = (k) => !only || only === k;
 
     const lines = await LedgerEntry.find({
@@ -85,7 +67,7 @@ async function planTenant(only) {
     // Only references that have a 'purchase' line are purchases; payment_out lines from elsewhere are left alone.
     const purchaseRefs = [...new Set(lines.filter((l) => l.type === 'purchase').map((l) => String(l.referenceId)))];
     const purchases = await Purchase.find({ _id: { $in: purchaseRefs } })
-        .select('purchaseNumber grandTotal supplier account items.isOtherItem items.quantity items.purchasePrice items.imeis')
+        .select('purchaseNumber supplier account')
         .lean();
     const byId = new Map(purchases.map((p) => [String(p._id), p]));
 
@@ -119,21 +101,6 @@ async function planTenant(only) {
             continue;
         }
 
-        if (want('amount')) {
-            const stored = round2(purchase.grandTotal);
-            const fromItems = itemsTotal(purchase);
-            for (const l of purchaseLines) {
-                if (Math.abs(round2(l.amount) - stored) < EPS) continue;
-                if (Math.abs(stored - fromItems) >= EPS) {
-                    plan.warnings.push(`${label}: ledger ${money(l.amount)}, purchase total ${money(stored)}, items add up to ${money(fromItems)}. Not changed, check by hand.`);
-                    continue;
-                }
-                plan.setAmount.push({ _id: l._id, amount: stored });
-                addSupplier(l.accountId, stored - Number(l.amount || 0));
-                plan.notes.push(`${label}: ${await nameOf(l.accountId)} ledger ${money(l.amount)} → ${money(stored)}`);
-            }
-        }
-
         if (want('supplier')) {
             const owner = idOf(purchase.supplier || purchase.account);
             if (!owner) continue;
@@ -154,7 +121,6 @@ async function applyPlan(tenantId, plan) {
     if (plan.softDelete.length) {
         await LedgerEntry.updateMany({ _id: { $in: plan.softDelete }, deletedAt: null }, { $set: { deletedAt: now } });
     }
-    for (const a of plan.setAmount) await LedgerEntry.updateOne({ _id: a._id }, { $set: { amount: a.amount } });
     for (const m of plan.moveSupplier) await LedgerEntry.updateOne({ _id: m._id }, { $set: { accountId: m.accountId } });
     await cache.bumpMany(['accounts:list', 'accounts:statement', 'purchases:list'], tenantId);
 }
@@ -222,4 +188,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { planTenant, itemsTotal };
+module.exports = { planTenant };

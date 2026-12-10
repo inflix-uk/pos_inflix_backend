@@ -122,7 +122,9 @@ describe('deletePurchase', () => {
 });
 
 describe('deletePurchaseItem', () => {
-    test('sets the ledger amount to the new purchase total', async () => {
+    // Non-serial quantities are live stock (sales reduce them), so the purchase total is not what
+    // was owed: removing a line must not rewrite the supplier ledger amount.
+    test('leaves the supplier ledger amount alone', async () => {
         const items = [
             { _id: 'a', isOtherItem: true, quantity: 2, purchasePrice: 100, name: 'Case' },
             { _id: 'b', isOtherItem: true, quantity: 1, purchasePrice: 50, name: 'Cable' }
@@ -136,10 +138,7 @@ describe('deletePurchaseItem', () => {
 
         expect(res.status).toHaveBeenCalledWith(200);
         expect(doc.grandTotal).toBe(200);
-        expect(ledgerUpdateMany).toHaveBeenCalledWith(
-            { referenceId: purchaseId, type: 'purchase', deletedAt: null },
-            { $set: { amount: 200 } }
-        );
+        expect(ledgerUpdateMany).not.toHaveBeenCalled();
     });
 });
 
@@ -163,7 +162,7 @@ describe('updatePurchaseDetails', () => {
 describe('repair-purchase-ledger planTenant', () => {
     const lean = (v) => ({ select: () => ({ lean: async () => v }), lean: async () => v });
 
-    test('finds lines of deleted purchases, stale amounts and wrong suppliers', async () => {
+    test('finds lines of deleted purchases and wrong suppliers, never touches amounts', async () => {
         const gone = '65f0a1b2c3d4e5f6a7b8c9e1';
         const edited = '65f0a1b2c3d4e5f6a7b8c9e2';
         const moved = '65f0a1b2c3d4e5f6a7b8c9e3';
@@ -186,12 +185,11 @@ describe('repair-purchase-ledger planTenant', () => {
         const plan = await planTenant(null);
 
         expect(plan.softDelete).toEqual(['l1', 'l2']);
-        expect(plan.setAmount).toEqual([{ _id: 'l3', amount: 800 }]);
+        expect(plan.setAmount).toBeUndefined();
         expect(plan.moveSupplier).toEqual([{ _id: 'l4', accountId: otherSupplierId }]);
-        expect(plan.warnings).toHaveLength(1);
-        expect(plan.warnings[0]).toMatch(/PUR-4/);
-        // Zanco: -34,500 +500 (deleted) -200 (edit) -300 (moved away)
-        expect(plan.suppliers.get(supplierId)).toBe(-34500);
+        expect(plan.warnings).toHaveLength(0);
+        // Zanco: -34,500 +500 (deleted) -300 (moved away); edited totals (PUR-2, PUR-4) are ignored
+        expect(plan.suppliers.get(supplierId)).toBe(-34300);
         expect(plan.suppliers.get(otherSupplierId)).toBe(300);
     });
 });
