@@ -20,6 +20,11 @@ const generalSettingsSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    /** When true, suppliers are left out of the Create Sales account list and cannot be the default sales account. */
+    salesHideSuppliers: {
+        type: Boolean,
+        default: false
+    },
     /** When true, non-IMEI products can be sold even if stock would go negative. When false (default), sale is blocked if insufficient stock. */
     allowNegativeStock: {
         type: Boolean,
