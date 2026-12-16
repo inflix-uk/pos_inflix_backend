@@ -16,10 +16,11 @@ async function invalidateGeneralSettingsCache(tenantId) {
 /**
  * Find an active account (Customer or Supplier) by id. Returns { doc, type: 'Customer'|'Supplier' } or null.
  */
-async function findActiveAccountById(id) {
+async function findActiveAccountById(id, { excludeSuppliers = false } = {}) {
     if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
     const customer = await Customer.findOne({ _id: id, isActive: true }).select('_id name').lean();
     if (customer) return { doc: customer, type: 'Customer' };
+    if (excludeSuppliers) return null;
     const supplier = await Supplier.findOne({ _id: id, isActive: true }).select('_id name').lean();
     if (supplier) return { doc: supplier, type: 'Supplier' };
     return null;
@@ -38,12 +39,13 @@ exports.getGeneralSettings = asyncHandler(async (req, res) => {
                 salesAutoSelectAccountEnabled: !!settings.salesAutoSelectAccountEnabled,
                 defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null,
                 retailModeEnabled: !!settings.retailModeEnabled,
+                salesHideSuppliers: !!settings.salesHideSuppliers,
                 allowNegativeStock: !!settings.allowNegativeStock,
                 accountBalanceAtCheckoutEnabled: settings.accountBalanceAtCheckoutEnabled !== false,
                 updatedAtUtc: settings.updatedAt
             };
             if (settings.defaultSalesAccountId) {
-                const account = await findActiveAccountById(settings.defaultSalesAccountId);
+                const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
                 if (account) {
                     out.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
                 }
@@ -84,9 +86,12 @@ exports.updateSalesAutoSelectAccount = asyncHandler(async (req, res) => {
             if (!mongoose.Types.ObjectId.isValid(id)) {
                 return res.status(400).json({ success: false, message: 'Invalid defaultSalesAccountId' });
             }
-            const account = await findActiveAccountById(id);
+            const account = await findActiveAccountById(id, { excludeSuppliers: !!settings.salesHideSuppliers });
             if (!account) {
-                return res.status(400).json({ success: false, message: 'Account not found or inactive' });
+                const message = settings.salesHideSuppliers
+                    ? 'Account not found or inactive (suppliers are hidden from sales)'
+                    : 'Account not found or inactive';
+                return res.status(400).json({ success: false, message });
             }
             settings.defaultSalesAccountId = account.doc._id;
         }
@@ -115,7 +120,7 @@ exports.updateSalesAutoSelectAccount = asyncHandler(async (req, res) => {
         defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null
     };
     if (settings.defaultSalesAccountId) {
-        const account = await findActiveAccountById(settings.defaultSalesAccountId);
+        const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
         if (account) {
             responseData.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
         }
@@ -157,12 +162,61 @@ exports.updateSalesMode = asyncHandler(async (req, res) => {
         salesAutoSelectAccountEnabled: !!settings.salesAutoSelectAccountEnabled,
         defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null,
         retailModeEnabled: !!settings.retailModeEnabled,
+        salesHideSuppliers: !!settings.salesHideSuppliers,
         allowNegativeStock: !!settings.allowNegativeStock,
         accountBalanceAtCheckoutEnabled: settings.accountBalanceAtCheckoutEnabled !== false,
         updatedAtUtc: settings.updatedAt
     };
     if (settings.defaultSalesAccountId) {
-        const account = await findActiveAccountById(settings.defaultSalesAccountId);
+        const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
+        if (account) {
+            data.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
+        }
+    }
+    res.status(200).json({
+        success: true,
+        message: 'Settings updated',
+        data
+    });
+});
+
+// @desc    Show or hide suppliers in the Create Sales account list
+// @route   PUT /api/settings/general/sales-hide-suppliers
+// @access  Private (settings.manage)
+exports.updateSalesHideSuppliers = asyncHandler(async (req, res) => {
+    const { salesHideSuppliers } = req.body;
+    if (typeof salesHideSuppliers !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'salesHideSuppliers must be a boolean' });
+    }
+    let settings = await GeneralSettings.findOne();
+    if (!settings) {
+        settings = await GeneralSettings.create({});
+    }
+    const before = { salesHideSuppliers: !!settings.salesHideSuppliers };
+    settings.salesHideSuppliers = salesHideSuppliers;
+    settings.updatedByUserId = req.user && req.user._id ? req.user._id : null;
+    await settings.save();
+    const after = { salesHideSuppliers: !!settings.salesHideSuppliers };
+    await activityLogService.logFromReq(req, {
+        action: 'SETTINGS_UPDATED',
+        entityType: 'Settings',
+        entityId: 'general-sales-hide-suppliers',
+        success: true,
+        message: salesHideSuppliers ? 'Suppliers hidden from Create Sales' : 'Suppliers shown in Create Sales',
+        diffJson: { before, after }
+    });
+    await invalidateGeneralSettingsCache(getTenantIdFromReq(req));
+    const data = {
+        salesAutoSelectAccountEnabled: !!settings.salesAutoSelectAccountEnabled,
+        defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null,
+        retailModeEnabled: !!settings.retailModeEnabled,
+        salesHideSuppliers: !!settings.salesHideSuppliers,
+        allowNegativeStock: !!settings.allowNegativeStock,
+        accountBalanceAtCheckoutEnabled: settings.accountBalanceAtCheckoutEnabled !== false,
+        updatedAtUtc: settings.updatedAt
+    };
+    if (settings.defaultSalesAccountId) {
+        const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
         if (account) {
             data.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
         }
@@ -204,12 +258,13 @@ exports.updateNegativeStock = asyncHandler(async (req, res) => {
         salesAutoSelectAccountEnabled: !!settings.salesAutoSelectAccountEnabled,
         defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null,
         retailModeEnabled: !!settings.retailModeEnabled,
+        salesHideSuppliers: !!settings.salesHideSuppliers,
         allowNegativeStock: !!settings.allowNegativeStock,
         accountBalanceAtCheckoutEnabled: settings.accountBalanceAtCheckoutEnabled !== false,
         updatedAtUtc: settings.updatedAt
     };
     if (settings.defaultSalesAccountId) {
-        const account = await findActiveAccountById(settings.defaultSalesAccountId);
+        const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
         if (account) {
             data.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
         }
@@ -251,12 +306,13 @@ exports.updateAccountBalanceAtCheckout = asyncHandler(async (req, res) => {
         salesAutoSelectAccountEnabled: !!settings.salesAutoSelectAccountEnabled,
         defaultSalesAccountId: settings.defaultSalesAccountId ? settings.defaultSalesAccountId.toString() : null,
         retailModeEnabled: !!settings.retailModeEnabled,
+        salesHideSuppliers: !!settings.salesHideSuppliers,
         allowNegativeStock: !!settings.allowNegativeStock,
         accountBalanceAtCheckoutEnabled: settings.accountBalanceAtCheckoutEnabled !== false,
         updatedAtUtc: settings.updatedAt
     };
     if (settings.defaultSalesAccountId) {
-        const account = await findActiveAccountById(settings.defaultSalesAccountId);
+        const account = await findActiveAccountById(settings.defaultSalesAccountId, { excludeSuppliers: !!settings.salesHideSuppliers });
         if (account) {
             data.defaultAccount = { _id: account.doc._id.toString(), name: account.doc.name };
         }

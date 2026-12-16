@@ -7,6 +7,7 @@ const SalesReturn = require('../models/SalesReturn');
 const BankAccount = require('../models/BankAccount');
 const Expense = require('../models/Expense');
 const Location = require('../models/Location');
+const GeneralSettings = require('../models/GeneralSettings');
 const mongoose = require('mongoose');
 const asyncHandler = require('../middleware/asyncHandler');
 const auditService = require('../services/auditService');
@@ -1032,13 +1033,21 @@ exports.getAccountsForSales = asyncHandler(async (req, res) => {
     const t0 = Date.now();
     const tenantId = getTenantIdFromReq(req) || 'default';
 
+    // Settings > Sales can hide suppliers from Create Sales. Applied per request on top of the
+    // cached body so toggling the setting takes effect immediately.
+    const gs = await GeneralSettings.findOne().select('salesHideSuppliers').lean();
+    const hideSuppliers = !!(gs && gs.salesHideSuppliers);
+    const applyVisibility = (body) => (hideSuppliers
+        ? { ...body, suppliers: [], counts: { ...body.counts, suppliers: 0 }, suppliersHidden: true }
+        : body);
+
     // Skip cache when caller explicitly asks (?fresh=1).
     if (req.query.fresh !== '1') {
         const entry = _accountsForSalesCache.get(tenantId);
         if (entry && Date.now() - entry.ts < ACCOUNTS_FOR_SALES_TTL) {
             res.setHeader('X-Cache', 'HIT');
             res.setHeader('Server-Timing', `total;dur=${Date.now() - t0}`);
-            return res.status(200).json(entry.body);
+            return res.status(200).json(applyVisibility(entry.body));
         }
     }
 
@@ -1071,5 +1080,5 @@ exports.getAccountsForSales = asyncHandler(async (req, res) => {
     _accountsForSalesCache.set(tenantId, { body, ts: Date.now() });
     res.setHeader('X-Cache', 'MISS');
     res.setHeader('Server-Timing', `total;dur=${Date.now() - t0}`);
-    res.status(200).json(body);
+    res.status(200).json(applyVisibility(body));
 });
