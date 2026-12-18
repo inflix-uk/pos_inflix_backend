@@ -31,6 +31,7 @@ const {
 } = require('../utils/returnedToSupplierQueries');
 const { purchasePartyLabel } = require('../utils/supplierDisplay');
 const { normalizePurchaseItems } = require('../utils/normalizePurchaseItems');
+const { moveBarcodesOutOfNames } = require('../utils/barcodeInName');
 const { formatProductName } = require('../utils/formatProductName');
 const { preservePurchaseItemBrandModels } = require('../utils/preservePurchaseItemBrandModels');
 const { preservePurchaseItemSids, countNewImeis } = require('../utils/preservePurchaseItemSids');
@@ -101,39 +102,9 @@ async function validateUniqueBarcodeAndImei(items, excludePurchaseId, tenantId) 
 
     const tid = tenantId || 'default';
     if (barcodes.length > 0) {
-        const uniqueBarcodes = [...new Set(barcodes)];
-        // A stock transfer creates a Product with the line's own barcode. A barcode this purchase already
-        // has is not a duplicate, or the purchase could never be edited again after a transfer.
-        let barcodesToCheck = uniqueBarcodes;
-        if (excludePurchaseId) {
-            const current = await Purchase.findOne({ _id: excludePurchaseId, tenantId: tid }).select('items.barcode').lean();
-            const own = new Set(((current && current.items) || []).map((it) => String(it.barcode || '').trim()));
-            barcodesToCheck = uniqueBarcodes.filter((b) => !own.has(b));
-        }
-        const inProduct = barcodesToCheck.length > 0
-            ? await Product.findOne({ tenantId: tid, barcode: { $in: barcodesToCheck } }).select('barcode').lean()
-            : null;
-        if (inProduct) {
-            return { valid: false, message: `Barcode "${inProduct.barcode}" already exists in products. Each barcode must be unique.` };
-        }
-        // Allow reusing a barcode whose stock is fully depleted (items.quantity <= 0) — matches
-        // stock-view's "available" filter, otherwise users see "not in stock" but cannot reuse the barcode.
-        const purchaseQuery = { tenantId: tid, 'items.barcode': { $in: uniqueBarcodes } };
-        if (excludePurchaseId) purchaseQuery._id = { $ne: excludePurchaseId };
-        const conflictingPurchases = await Purchase.find(purchaseQuery).select('items.barcode items.quantity items.isOtherItem').lean();
-        for (const p of conflictingPurchases) {
-            const found = (p.items || []).find((it) => {
-                if (!it.barcode || !uniqueBarcodes.includes(String(it.barcode).trim())) return false;
-                if (it.isOtherItem) {
-                    const q = Number(it.quantity);
-                    if (Number.isFinite(q) && q <= 0) return false; // depleted non-serial line — barcode is free
-                }
-                return true;
-            });
-            if (found) {
-                return { valid: false, message: `Barcode "${found.barcode}" is already used in another parcel. Each barcode must be unique in the system.` };
-            }
-        }
+        // Non-serial barcodes identify the product, not one delivery: the same barcode may be on
+        // several parcels (restocks) and on a catalogue Product. Only duplicates inside this parcel
+        // are rejected.
         const withinSame = barcodes.filter((b, i) => barcodes.indexOf(b) !== i);
         if (withinSame.length > 0) {
             return { valid: false, message: `Duplicate barcode in this parcel: "${withinSame[0]}". Each barcode must be unique.` };
@@ -2015,6 +1986,7 @@ async function createPurchaseRecord(req, opts = {}) {
 
     if (req.body.items && req.body.items.length > 0) {
         req.body.items = normalizePurchaseItems(req.body.items);
+        req.body.items = moveBarcodesOutOfNames(req.body.items);
         req.body.items = dedupeOtherItemsByBarcodeKeepingFirst(req.body.items);
         recomputePurchaseAggregatesFromItems(req.body);
     }
@@ -2244,6 +2216,7 @@ exports.updatePurchase = asyncHandler(async (req, res) => {
             }
         }
         req.body.items = normalizePurchaseItems(req.body.items);
+        req.body.items = moveBarcodesOutOfNames(req.body.items);
         req.body.items = dedupeOtherItemsByBarcodeKeepingFirst(req.body.items);
         // Never wipe brandModel on edit when the client sends a blank model for an
         // existing serial group (name↔id mismatch on purchase edit). Match by IMEI.

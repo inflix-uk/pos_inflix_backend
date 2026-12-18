@@ -25,6 +25,7 @@
     "db:clear-expenses": "node src/scripts/clearExpenses.js",
     "db:backfill-sale-costs": "node src/scripts/backfillSaleLineCosts.js",
     "db:backfill-serial-index": "node src/scripts/backfillSerialIndex.js",
+    "db:move-barcodes-out-of-names": "node scripts/move-barcodes-out-of-item-names.js",
     "db:migrate-per-imei-sid": "node src/scripts/migratePerImeiSid.js",
     "db:backfill-occurred-at": "node src/scripts/backfill-occurred-at.js",
     "db:backfill-tenant-default": "node src/scripts/backfill-tenant-default.js",
