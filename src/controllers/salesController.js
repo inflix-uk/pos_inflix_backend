@@ -44,6 +44,8 @@ const {
     computeWholesaleTotalOwing,
     resolveWholesaleCheckoutAmounts,
 } = require('../utils/wholesalePaymentAmounts');
+const { applyVatToSaleItems, soldOnMarginKeys, vatTotalMismatch, VAT_MISMATCH_RESPONSE } = require('../services/saleVatService');
+const { computeSaleVat } = require('../utils/saleVat');
 const { evaluateCustomerCredit } = require('../utils/customerCreditPolicy');
 const mongoose = require('mongoose');
 
@@ -739,6 +741,19 @@ exports.updateSale = asyncHandler(async (req, res) => {
                 });
             }
         }
+        if (sale.vat && sale.vat.applied) {
+            const withVat = await applyVatToSaleItems(body.items, {
+                tenantId,
+                pricesInclude: sale.vat.pricesInclude,
+                discount: typeof body.discount === 'number' ? body.discount : sale.discount,
+                soldOnMargin: soldOnMarginKeys(sale.items),
+            });
+            if (typeof body.total === 'number' && vatTotalMismatch(body.total, withVat.total)) {
+                return res.status(409).json(VAT_MISMATCH_RESPONSE);
+            }
+            Object.assign(body, { items: withVat.items, subtotal: withVat.subtotal, tax: withVat.tax, total: withVat.total });
+            sale.vat = withVat.vat;
+        }
         newItems = body.items.map((i) => ({
             sku: i.sku,
             name: i.name,
@@ -751,7 +766,8 @@ exports.updateSale = asyncHandler(async (req, res) => {
             colour: (i.colour != null && String(i.colour).trim()) ? String(i.colour).trim() : '',
             brandModel: (i.brandModel != null && String(i.brandModel).trim()) ? String(i.brandModel).trim() : '',
             capacity: (i.capacity != null && String(i.capacity).trim()) ? String(i.capacity).trim() : '',
-            unit_cost_at_sale: typeof i.unit_cost_at_sale === 'number' ? round2(i.unit_cost_at_sale) : undefined
+            unit_cost_at_sale: typeof i.unit_cost_at_sale === 'number' ? round2(i.unit_cost_at_sale) : undefined,
+            ...(sale.vat && sale.vat.applied ? { vatScheme: i.vatScheme, vatRate: i.vatRate, vatAmount: i.vatAmount } : {})
         }));
         // A line keeps the cost it was sold at, taken from the same line before the edit — matched
         // by SKU (in order when a SKU repeats), never by position: removing or reordering a line
@@ -800,9 +816,19 @@ exports.updateSale = asyncHandler(async (req, res) => {
                 unit_cost_at_sale,
                 cost_missing,
                 purchaseId,
-                purchaseItemId
+                purchaseItemId,
+                ...(i.vatScheme ? { vatScheme: i.vatScheme, vatRate: i.vatRate, vatAmount: i.vatAmount } : {})
             };
         });
+    } else if (sale.vat && sale.vat.applied) {
+        // Totals follow the lines, which didn't change; only a new discount can move the VAT.
+        const result = computeSaleVat(sale.items, {
+            pricesInclude: sale.vat.pricesInclude,
+            discount: typeof body.discount === 'number' ? body.discount : sale.discount,
+        });
+        sale.items.forEach((item, idx) => { item.vatAmount = result.lines[idx].vat; });
+        sale.vat = { applied: true, pricesInclude: sale.vat.pricesInclude, summary: result.summary };
+        Object.assign(body, { subtotal: result.subtotal, tax: result.tax, total: result.total });
     }
 
     if (typeof body.subtotal === 'number') sale.subtotal = body.subtotal;
@@ -1482,7 +1508,9 @@ exports.createSale = asyncHandler(async (req, res) => {
                 unit_cost_at_sale: i.unit_cost_at_sale != null ? Number(i.unit_cost_at_sale) : undefined,
                 purchaseId: i.purchaseId || undefined,
                 purchaseItemId: i.purchaseItemId || undefined,
-                cost_missing: !!i.cost_missing
+                cost_missing: !!i.cost_missing,
+                vatScheme: i.vatScheme,
+                vatRate: i.vatRate
             };
         }),
         subtotal: Number(body.subtotal) || 0,
@@ -1500,6 +1528,23 @@ exports.createSale = asyncHandler(async (req, res) => {
     saleData.items = await enrichSaleItemsFromPurchase(saleData.items, tenantId);
 
     const generalSettings = await GeneralSettings.getSettings();
+
+    // VAT is worked out here, never taken from the client; the client's total must agree, because
+    // it is what the customer was asked to pay.
+    if (generalSettings.vatRegistered) {
+        const withVat = await applyVatToSaleItems(saleData.items, {
+            tenantId,
+            pricesInclude: generalSettings.vatPricesInclude !== false,
+            discount: saleData.discount,
+        });
+        if (vatTotalMismatch(body.total, withVat.total)) {
+            return res.status(409).json(VAT_MISMATCH_RESPONSE);
+        }
+        Object.assign(saleData, withVat);
+    } else if (saleData.items.some((i) => i.vatScheme)) {
+        // The screen still has VAT on, so it may have charged VAT the shop no longer adds.
+        return res.status(409).json(VAT_MISMATCH_RESPONSE);
+    }
 
     if (body.type === 'retail') {
         saleData.paymentMethod = body.paymentMethod || 'cash';
@@ -1853,6 +1898,20 @@ exports.createSale = asyncHandler(async (req, res) => {
     });
 });
 
+/**
+ * Unit price the customer paid for each line, used as the refund price. VAT that was added on
+ * top of the item price is part of it.
+ */
+function unitPricesPaid(sale) {
+    const items = sale.items || [];
+    const vatOnTop = sale.vat && sale.vat.applied && !sale.vat.pricesInclude;
+    const lines = vatOnTop ? computeSaleVat(items, { pricesInclude: false }).lines : null;
+    return items.map((item, idx) => {
+        const qty = Number(item.quantity) || 0;
+        return round2(lines && qty > 0 ? lines[idx].grossBeforeDiscount / qty : Number(item.price) || 0);
+    });
+}
+
 // @desc    Get return-eligible lines for a sale (qty purchased, already returned, returnable)
 // @route   GET /api/sales/:id/return-lines
 // @access  Private
@@ -1891,6 +1950,7 @@ exports.getReturnLines = asyncHandler(async (req, res) => {
         }
     }
 
+    const unitPrices = unitPricesPaid(sale);
     const lines = (sale.items || []).map((item, idx) => {
         const name = (item.name || '').trim();
         const sku = (item.sku || '').trim();
@@ -1909,7 +1969,7 @@ exports.getReturnLines = asyncHandler(async (req, res) => {
             lineIndex: idx,
             sku: item.sku,
             name: item.name || '',
-            price: round2(Number(item.price) || 0),
+            price: unitPrices[idx],
             quantity: qtyPurchased,
             qtyAlreadyReturned,
             qtyReturnable,
@@ -1977,7 +2037,7 @@ exports.getFindBySerial = asyncHandler(async (req, res) => {
             line: {
                 sku: line.sku,
                 name: line.name,
-                price: round2(Number(line.price) || 0),
+                price: unitPricesPaid(sale)[lineIndex],
                 quantity: line.quantity,
                 serialNumbers: line.serialNumbers || [],
             },

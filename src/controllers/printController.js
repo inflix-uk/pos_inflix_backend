@@ -62,6 +62,7 @@ exports.getReceiptEscpos = asyncHandler(async (req, res) => {
         companyAddress,
         locationPhone,
         locationEmail,
+        vatNumber: (locationResult.location && locationResult.location.vatNumber) || (about && about.vatNumber) || '',
         receiptTerms: (notesTerms && notesTerms.receiptPrinterSalesTerms) || '',
         salesPrint,
         logoEscpos,

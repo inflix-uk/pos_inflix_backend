@@ -1,4 +1,6 @@
 const GeneralSettings = require('../models/GeneralSettings');
+const AboutSettings = require('../models/AboutSettings');
+const Location = require('../models/Location');
 const Customer = require('../models/Customer');
 const Supplier = require('../models/Supplier');
 const asyncHandler = require('../middleware/asyncHandler');
@@ -226,6 +228,78 @@ exports.updateSalesHideSuppliers = asyncHandler(async (req, res) => {
         message: 'Settings updated',
         data
     });
+});
+
+function salesVatData(settings) {
+    return {
+        vatRegistered: !!settings.vatRegistered,
+        vatPricesInclude: settings.vatPricesInclude !== false
+    };
+}
+
+// @desc    VAT settings for Create Sales (readable by anyone who can sell, unlike the full settings)
+// @route   GET /api/settings/general/sales-vat
+// @access  Private (sale.create, sale.view or settings.view)
+exports.getSalesVat = asyncHandler(async (req, res) => {
+    const [settings, about] = await Promise.all([GeneralSettings.getSettings(), AboutSettings.getSettings()]);
+    res.status(200).json({
+        success: true,
+        data: { ...salesVatData(settings), vatNumber: (about && about.vatNumber) || '' }
+    });
+});
+
+// @desc    Turn VAT on normal sales on or off
+// @route   PUT /api/settings/general/sales-vat
+// @access  Private (settings.manage)
+exports.updateSalesVat = asyncHandler(async (req, res) => {
+    const { vatRegistered, vatPricesInclude, vatNumber } = req.body;
+    if (typeof vatRegistered !== 'boolean' || typeof vatPricesInclude !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'vatRegistered and vatPricesInclude must be true or false' });
+    }
+    const about = await AboutSettings.getSettings();
+    let number = String((about && about.vatNumber) || '').trim();
+    if (vatNumber !== undefined) {
+        const cleaned = String(vatNumber || '').replace(/[\s.-]/g, '').toUpperCase();
+        if (cleaned && !/^(GB|XI)?\d{9}(\d{3})?$/.test(cleaned)) {
+            return res.status(400).json({ success: false, message: 'Enter a UK VAT number: 9 digits, with or without GB in front.' });
+        }
+        number = cleaned;
+    }
+    if (vatRegistered && !number) {
+        // A VAT invoice without the seller's VAT number is not valid.
+        const [active, missing] = await Promise.all([
+            Location.countDocuments({ isActive: true }),
+            Location.countDocuments({ isActive: true, vatNumber: { $in: [null, ''] } })
+        ]);
+        if (active === 0 || missing > 0) {
+            return res.status(400).json({ success: false, message: 'Enter your VAT number before turning VAT on.' });
+        }
+    }
+
+    const settings = await GeneralSettings.getSettings();
+    const before = { ...salesVatData(settings), vatNumber: about.vatNumber || '' };
+    if (number !== (about.vatNumber || '')) {
+        about.vatNumber = number;
+        about.updatedBy = req.user && req.user._id ? req.user._id : about.updatedBy;
+        await about.save();
+        await cache.bumpNs('settings:about', getTenantIdFromReq(req));
+    }
+    settings.vatRegistered = vatRegistered;
+    settings.vatPricesInclude = vatPricesInclude;
+    settings.updatedByUserId = req.user && req.user._id ? req.user._id : null;
+    await settings.save();
+    const data = { ...salesVatData(settings), vatNumber: number };
+
+    await activityLogService.logFromReq(req, {
+        action: 'SETTINGS_UPDATED',
+        entityType: 'Settings',
+        entityId: 'general-sales-vat',
+        success: true,
+        message: vatRegistered ? 'VAT on sales turned on or changed' : 'VAT on sales turned off',
+        diffJson: { before, after: data }
+    });
+    await invalidateGeneralSettingsCache(getTenantIdFromReq(req));
+    res.status(200).json({ success: true, message: 'Settings updated', data });
 });
 
 // @desc    Update negative stock allowance (non-IMEI products)

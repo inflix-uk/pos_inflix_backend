@@ -21,8 +21,28 @@ const saleItemSchema = new mongoose.Schema({
     cost_missing: { type: Boolean, default: false },
     /** Traceability: purchase and item that supplied cost (serial or qty). */
     purchaseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Purchase', default: null },
-    purchaseItemId: { type: mongoose.Schema.Types.ObjectId, default: null }
+    purchaseItemId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    /** VAT treatment; only set on sales with vat.applied. vatAmount is after the sale discount. */
+    vatScheme: { type: String, enum: ['vat', 'margin', 'exempt'], default: undefined },
+    vatRate: { type: Number, min: 0, default: undefined },
+    vatAmount: { type: Number, min: 0, default: undefined }
 }, { _id: true });
+
+/** Snapshot taken at sale time, so changing the shop's VAT settings never changes an old invoice. */
+const saleVatSchema = new mongoose.Schema({
+    applied: { type: Boolean, default: true },
+    /** True when item prices include VAT; false when VAT was added on top. */
+    pricesInclude: { type: Boolean, required: true },
+    /** Totals per treatment, after discount. */
+    summary: [{
+        _id: false,
+        scheme: { type: String, enum: ['vat', 'margin', 'exempt'] },
+        rate: { type: Number },
+        net: { type: Number },
+        vat: { type: Number },
+        gross: { type: Number }
+    }]
+}, { _id: false });
 
 const paymentBreakdownSchema = new mongoose.Schema({
     cash: { type: Number, default: 0, min: 0 },
@@ -47,7 +67,9 @@ const saleSchema = new mongoose.Schema({
     type: { type: String, enum: ['retail', 'wholesale', 'repair'], required: true },
     items: [saleItemSchema],
     subtotal: { type: Number, required: true, min: 0 },
+    /** With vat.applied: the VAT contained in total − discount. */
     tax: { type: Number, default: 0, min: 0 },
+    vat: { type: saleVatSchema, default: undefined },
     total: { type: Number, required: true, min: 0 },
     discount: { type: Number, default: 0, min: 0 },
     discountType: { type: String, enum: ['flat', 'percent'], default: 'flat' },
