@@ -59,6 +59,13 @@ const cleanSerials = (item) => (Array.isArray(item.serialNumbers) ? item.serialN
     .map((s) => String(s || '').trim())
     .filter(Boolean);
 
+/** IMEIs (or SKUs, for lines without IMEIs) sold on the margin scheme. */
+function soldOnMarginKeys(items) {
+    return new Set((items || [])
+        .filter((i) => i.vatScheme === 'margin')
+        .flatMap((i) => { const s = cleanSerials(i); return s.length > 0 ? s : [String(i.sku)]; }));
+}
+
 function purchaseLineOf(item) {
     const m = NO_IMEI_SKU.exec(String(item.sku || '').trim());
     if (m) return { purchaseId: m[1], purchaseItemId: m[2] };
@@ -71,8 +78,8 @@ function purchaseLineOf(item) {
 /**
  * Give every sale line its VAT treatment (staff choice, else the purchase's tax option, else 20%)
  * and work out the sale's VAT.
- * @param {Set<string>} [opts.soldOnMargin] SKUs an edited sale already sold on the margin scheme;
- *   they stay on it even if the purchase's tax option was changed since.
+ * @param {Set<string>} [opts.soldOnMargin] what an edited sale already sold on the margin scheme
+ *   (soldOnMarginKeys); it stays there even if the purchase's tax option was changed since.
  */
 async function applyVatToSaleItems(items, { tenantId, pricesInclude, discount, soldOnMargin = new Set() }) {
     const serials = [...new Set(items.flatMap(cleanSerials))];
@@ -84,7 +91,7 @@ async function applyVatToSaleItems(items, { tenantId, pricesInclude, discount, s
         const ref = purchaseLineOf(item);
         return splitLineByTreatment(item, (serial) => {
             const tax = serial != null ? taxes.serials[serial] : ref && taxes.items[ref.purchaseItemId];
-            const keepMargin = chosen && chosen.scheme === 'margin' && soldOnMargin.has(String(item.sku));
+            const keepMargin = chosen && chosen.scheme === 'margin' && soldOnMargin.has(serial != null ? serial : String(item.sku));
             return keepMargin ? chosen : resolveTreatment(chosen, treatmentFromTax(tax));
         });
     });
@@ -109,4 +116,4 @@ const VAT_MISMATCH_RESPONSE = Object.freeze({
     message: 'The VAT on this order has changed. Refresh the page, check the total and try again.',
 });
 
-module.exports = { lookupPurchaseTaxes, applyVatToSaleItems, vatTotalMismatch, VAT_MISMATCH_RESPONSE };
+module.exports = { lookupPurchaseTaxes, applyVatToSaleItems, soldOnMarginKeys, vatTotalMismatch, VAT_MISMATCH_RESPONSE };

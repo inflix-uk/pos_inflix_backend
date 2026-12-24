@@ -44,7 +44,7 @@ const {
     computeWholesaleTotalOwing,
     resolveWholesaleCheckoutAmounts,
 } = require('../utils/wholesalePaymentAmounts');
-const { applyVatToSaleItems, vatTotalMismatch, VAT_MISMATCH_RESPONSE } = require('../services/saleVatService');
+const { applyVatToSaleItems, soldOnMarginKeys, vatTotalMismatch, VAT_MISMATCH_RESPONSE } = require('../services/saleVatService');
 const { computeSaleVat } = require('../utils/saleVat');
 const { evaluateCustomerCredit } = require('../utils/customerCreditPolicy');
 const mongoose = require('mongoose');
@@ -746,7 +746,7 @@ exports.updateSale = asyncHandler(async (req, res) => {
                 tenantId,
                 pricesInclude: sale.vat.pricesInclude,
                 discount: typeof body.discount === 'number' ? body.discount : sale.discount,
-                soldOnMargin: new Set(sale.items.filter((i) => i.vatScheme === 'margin').map((i) => String(i.sku))),
+                soldOnMargin: soldOnMarginKeys(sale.items),
             });
             if (typeof body.total === 'number' && vatTotalMismatch(body.total, withVat.total)) {
                 return res.status(409).json(VAT_MISMATCH_RESPONSE);

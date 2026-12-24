@@ -27,7 +27,7 @@ const AboutSettings = require('../src/models/AboutSettings');
 const { createSale, updateSale, getReturnLines } = require('../src/controllers/salesController');
 const { updateSalesVat } = require('../src/controllers/generalSettingsController');
 const { computeSaleVat, treatmentFromTax, resolveTreatment, splitLineByTreatment } = require('../src/utils/saleVat');
-const { applyVatToSaleItems } = require('../src/services/saleVatService');
+const { applyVatToSaleItems, soldOnMarginKeys } = require('../src/services/saleVatService');
 const { buildReceiptEscpos } = require('../src/utils/escposReceipt');
 
 const std = (price, quantity = 1, rate = 20) => ({ price, quantity, vatScheme: 'vat', vatRate: rate });
@@ -138,6 +138,20 @@ describe('treatment of an item', () => {
         expect(r.items.map((i) => [i.serialNumbers, i.vatScheme, i.vatAmount])).toEqual([[['111'], 'margin', 0], [['222'], 'vat', 20]]);
         expect(r).toMatchObject({ total: 240, tax: 20 });
     });
+});
+
+test('an edit keeps units already sold on the margin scheme there, but not newly added VAT units', async () => {
+    mockPurchases();
+    const r = await applyVatToSaleItems(
+        [{ sku: 'P', price: 120, quantity: 2, serialNumbers: ['222', '333'], vatScheme: 'margin' }],
+        { tenantId: 't', pricesInclude: true, discount: 0, soldOnMargin: soldOnMarginKeys([{ sku: 'P', serialNumbers: ['222'], vatScheme: 'margin' }]) }
+    );
+    expect(r.tax).toBe(0);
+    const added = await applyVatToSaleItems(
+        [{ sku: 'P', price: 120, quantity: 1, serialNumbers: ['222'], vatScheme: 'margin' }],
+        { tenantId: 't', pricesInclude: true, discount: 0, soldOnMargin: soldOnMarginKeys([{ sku: 'P', serialNumbers: ['111'], vatScheme: 'margin' }]) }
+    );
+    expect(added.tax).toBe(20);
 });
 
 describe('createSale', () => {
