@@ -13,6 +13,7 @@ const SoldSerial = require('../models/SoldSerial');
 const SerialHistory = require('../models/SerialHistory');
 const SerialIndex = require('../models/SerialIndex');
 const LedgerEntry = require('../models/LedgerEntry');
+const { lookupPurchaseTaxes } = require('../services/saleVatService');
 const asyncHandler = require('../middleware/asyncHandler');
 const auditService = require('../services/auditService');
 const activityLogService = require('../services/activityLogService');
@@ -731,44 +732,9 @@ exports.getPurchaseItemTaxes = asyncHandler(async (req, res) => {
         .map((s) => String(s || '').trim())
         .filter(Boolean))].slice(0, 500);
     const tenantId = getTenantIdFromReq(req) || 'default';
-    const toTax = (t) => (t && typeof t === 'object' && t.name
-        ? { taxId: String(t._id), name: t.name, rate: Number(t.rate) || 0, type: t.type || 'percentage' }
-        : null);
+    const data = await lookupPurchaseTaxes({ items: wanted, serials }, tenantId);
 
-    const itemsOut = {};
-    if (wanted.length > 0) {
-        const itemIds = new Set(wanted.map((x) => x.purchaseItemId));
-        const purchases = await Purchase.find(
-            { _id: { $in: [...new Set(wanted.map((x) => x.purchaseId))] }, tenantId },
-            { 'items._id': 1, 'items.tax': 1 }
-        ).populate('items.tax', 'name rate type').lean();
-        for (const p of purchases) {
-            for (const it of p.items || []) {
-                const id = it._id ? String(it._id) : '';
-                if (id && itemIds.has(id)) itemsOut[id] = toTax(it.tax);
-            }
-        }
-    }
-
-    const serialsOut = {};
-    if (serials.length > 0) {
-        const wantedSerials = new Set(serials);
-        // Oldest first, so the latest purchase of a re-bought serial wins.
-        const purchases = await Purchase.find(
-            { tenantId, 'items.imeis': { $in: serials } },
-            { createdAt: 1, 'items.imeis': 1, 'items.tax': 1 }
-        ).sort({ createdAt: 1 }).populate('items.tax', 'name rate type').lean();
-        for (const p of purchases) {
-            for (const it of p.items || []) {
-                for (const imei of it.imeis || []) {
-                    const sn = String(imei).trim();
-                    if (wantedSerials.has(sn)) serialsOut[sn] = toTax(it.tax);
-                }
-            }
-        }
-    }
-
-    res.status(200).json({ success: true, data: { items: itemsOut, serials: serialsOut } });
+    res.status(200).json({ success: true, data });
 });
 
 

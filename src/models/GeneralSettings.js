@@ -40,6 +40,16 @@ const generalSettingsSchema = new mongoose.Schema({
         type: Boolean,
         default: true
     },
+    /** Shop is VAT registered: normal sales work out VAT and print VAT invoices. Off by default. */
+    vatRegistered: {
+        type: Boolean,
+        default: false
+    },
+    /** When true, prices on Create Sales already include VAT; when false, VAT is added on top. */
+    vatPricesInclude: {
+        type: Boolean,
+        default: true
+    },
     updatedByUserId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'User',

@@ -3,6 +3,7 @@
  * Deterministic: same sale + settings => same bytes.
  * Commands: ESC @ init, ESC a alignment, ESC E bold, LF line feed, GS V cut.
  */
+const { computeSaleVat } = require('./saleVat');
 const { mergeReceiptPrinterSalesPrint } = require('./receiptPrinterPrintOptions');
 
 const ESC = 0x1b;
@@ -347,6 +348,10 @@ function buildReceiptEscpos(sale, settings, variantAttributeSlugsOrderBySku = {}
     const locationPhone = (settings && settings.locationPhone) || '';
     const locationEmail = (settings && settings.locationEmail) || '';
     const receiptTerms = (settings && settings.receiptTerms) || '';
+    const saleVat = sale.vat && sale.vat.applied
+        ? computeSaleVat(sale.items, { pricesInclude: sale.vat.pricesInclude, discount: sale.discount })
+        : null;
+    const vatNumber = String((settings && settings.vatNumber) || '').trim();
     const o = mergeReceiptPrinterSalesPrint((settings && settings.salesPrint) || {});
     const cols = lineCharsForPaper(o.paperWidthMm);
 
@@ -476,7 +481,7 @@ function buildReceiptEscpos(sale, settings, variantAttributeSlugsOrderBySku = {}
             case 'items': {
                 drawDividerBeforeItems();
                 if (o.showLineItems === false) break;
-                (sale.items || []).forEach((item) => {
+                (sale.items || []).forEach((item, idx) => {
                     const slugOrder = item.sku ? variantAttributeSlugsOrderBySku[item.sku] : undefined;
                     const categoryName = item.sku ? categoryNameBySku[item.sku] : undefined;
                     const desc = receiptItemDescriptionLine(item, slugOrder, categoryName);
@@ -487,8 +492,11 @@ function buildReceiptEscpos(sale, settings, variantAttributeSlugsOrderBySku = {}
                         }
                     }
                     const qty = item.quantity || 1;
-                    const price = item.price != null ? Number(item.price) : 0;
-                    const lineTotal = qty * price;
+                    // Receipts always show what the customer pays, so VAT added on top is included.
+                    const lineTotal = saleVat
+                        ? saleVat.lines[idx].grossBeforeDiscount
+                        : qty * (item.price != null ? Number(item.price) : 0);
+                    const price = saleVat ? lineTotal / qty : (item.price != null ? Number(item.price) : 0);
                     parts.push(line(`${qty} x ${formatMoney(price)} = ${formatMoney(lineTotal)}`.slice(0, cols)));
                     parts.push(line());
                 });
@@ -497,7 +505,7 @@ function buildReceiptEscpos(sale, settings, variantAttributeSlugsOrderBySku = {}
             case 'total': {
                 if (o.showTotal === false) break;
                 parts.push(line(dividerLine(cols)));
-                const subtotal = sale.subtotal != null ? Number(sale.subtotal) : 0;
+                const subtotal = saleVat ? saleVat.total : sale.subtotal != null ? Number(sale.subtotal) : 0;
                 const discount = sale.discount != null ? Number(sale.discount) : 0;
                 // sale.total is pre-discount in this codebase; final amount is total - discount (mirrors A4 / 80mm PDF).
                 const finalTotal = (sale.total != null ? Number(sale.total) : 0) - discount;
@@ -511,6 +519,19 @@ function buildReceiptEscpos(sale, settings, variantAttributeSlugsOrderBySku = {}
                 parts.push(boldOn());
                 parts.push(lineLeftRight(cols, 'Total:', formatMoney(finalTotal)));
                 parts.push(boldOff());
+                if (saleVat) {
+                    for (const g of saleVat.summary) {
+                        if (g.scheme === 'vat') {
+                            parts.push(lineLeftRight(cols, `VAT ${g.rate}% in ${formatMoney(g.gross)}:`, formatMoney(g.vat)));
+                        } else {
+                            parts.push(lineLeftRight(cols, g.scheme === 'margin' ? 'Margin scheme items:' : 'VAT exempt items:', formatMoney(g.gross)));
+                        }
+                    }
+                    if (saleVat.summary.some((g) => g.scheme === 'margin')) {
+                        parts.push(line('Margin scheme - second hand goods'));
+                    }
+                    if (vatNumber) parts.push(line(`VAT no. ${vatNumber}`.slice(0, cols)));
+                }
                 parts.push(line());
                 appendPaymentBreakdown(parts, sale, cols);
                 break;
