@@ -466,10 +466,19 @@ function buildInStockProductFromItem(purchase, item, itemIndex, serial) {
 }
 
 // Legacy path: SoldSerial + SerialHistory + Purchase scan (used when SerialIndex misses). Scoped by tenantId.
+// Every serial gets a result: long lists are looked up in chunks, never cut short.
+const SERIAL_LOOKUP_CHUNK = 500;
 async function legacyFindInStockSerials(serials, tenantId) {
-    if (!serials || serials.length === 0) return [];
+    const list = serials || [];
+    const results = [];
+    for (let i = 0; i < list.length; i += SERIAL_LOOKUP_CHUNK) {
+        results.push(...await legacyFindInStockSerialsChunk(list.slice(i, i + SERIAL_LOOKUP_CHUNK), tenantId));
+    }
+    return results;
+}
+
+async function legacyFindInStockSerialsChunk(toProcess, tenantId) {
     const tid = tenantId || 'default';
-    const toProcess = serials.slice(0, 500);
     const [soldDocs, blockedReturned] = await Promise.all([
         SoldSerial.find({ serialNumber: { $in: toProcess }, status: { $ne: 'returned' } }).select('serialNumber').populate('saleId', 'reference customerName status').lean(),
         // Only block if returned AND not currently on a live purchase (allows re-purchase).
@@ -604,6 +613,8 @@ async function reindexSerialsFromPurchases(serials, tenantId) {
 }
 exports.reindexSerialsFromPurchases = reindexSerialsFromPurchases;
 
+const MAX_SERIALS_PER_LOOKUP = 10000;
+
 // @desc    Batch find in-stock products by serial/IMEI (for bulk add to cart)
 // @route   POST /api/purchases/find-in-stock-serials
 // @access  Private
@@ -614,11 +625,16 @@ exports.getFindInStockSerialsBatch = asyncHandler(async (req, res) => {
     if (unique.length === 0) {
         return res.status(200).json({ success: true, data: { results: [] } });
     }
-    const MAX_BATCH = 500;
-    const toProcess = unique.length > MAX_BATCH ? unique.slice(0, MAX_BATCH) : unique;
+    // Refuse an oversized list outright: a shortened one would leave units off the invoice unnoticed.
+    if (unique.length > MAX_SERIALS_PER_LOOKUP) {
+        return res.status(400).json({
+            success: false,
+            message: `Too many serials at once (${unique.length}). Look up at most ${MAX_SERIALS_PER_LOOKUP} at a time.`
+        });
+    }
     const tenantId = getTenantIdFromReq(req);
 
-    const { results, cacheHits, cacheMisses, dbTimeMs, totalTimeMs } = await serialIndexService.lookupSerials(tenantId, toProcess);
+    const { results, cacheHits, cacheMisses, dbTimeMs, totalTimeMs } = await serialIndexService.lookupSerials(tenantId, unique);
 
     const indexProductIncomplete = (p) => {
         if (!p) return true;
@@ -711,7 +727,7 @@ exports.getFindInStockSerialsBatch = asyncHandler(async (req, res) => {
     }
 
     if (process.env.NODE_ENV !== 'test') {
-        console.info('[find-in-stock-serials]', { cacheHits, cacheMisses, dbTimeMs, totalTimeMs, n: toProcess.length });
+        console.info('[find-in-stock-serials]', { cacheHits, cacheMisses, dbTimeMs, totalTimeMs, n: unique.length });
     }
 
     res.status(200).json({ success: true, data: { results } });
@@ -726,11 +742,10 @@ exports.getPurchaseItemTaxes = asyncHandler(async (req, res) => {
     const body = req.body || {};
     const isId = (v) => typeof v === 'string' && /^[a-f0-9]{24}$/i.test(v);
     const wanted = (Array.isArray(body.items) ? body.items : [])
-        .filter((x) => x && isId(x.purchaseId) && isId(x.purchaseItemId))
-        .slice(0, 500);
+        .filter((x) => x && isId(x.purchaseId) && isId(x.purchaseItemId));
     const serials = [...new Set((Array.isArray(body.serials) ? body.serials : [])
         .map((s) => String(s || '').trim())
-        .filter(Boolean))].slice(0, 500);
+        .filter(Boolean))];
     const tenantId = getTenantIdFromReq(req) || 'default';
     const data = await lookupPurchaseTaxes({ items: wanted, serials }, tenantId);
 
